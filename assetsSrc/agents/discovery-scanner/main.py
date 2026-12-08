@@ -137,21 +137,23 @@ _agent_table_name = os.environ.get('AGENT_TABLE_NAME', '')
 _agent_id = os.environ.get('FLOWAMP_AGENT_ID', 'flowamp_discovery_scanner_dev')
 _ssm_namespace = os.environ.get('SSM_NAMESPACE', 'flowamp')
 _environment = os.environ.get('ENVIRONMENT', 'dev')
-_ENRICHMENT_FIELDS = ('capabilities', 'category', 'riskTier', 'suggestedOwner')
+# `category` is deliberately absent: it is a business classification owned by operators and
+# edited by hand like `owner`, so discovery neither infers nor backfills
+# it. A row without one renders as Uncategorized.
+_ENRICHMENT_FIELDS = ('capabilities', 'riskTier', 'suggestedOwner')
 _BACKOFF_CAP = 30.0
 _BACKOFF_BASE = 1.0
 
 # Canonical platformId (FLOWAMP_PLATFORMS sentinel id) for Amazon Bedrock AgentCore.
 # Every runtime returned by list_agent_runtimes is stamped with this value. The env
-# var lets operators swap the id; the default mirrors scripts/seed_sentinels.py.
+# var lets operators swap the id.
 _BEDROCK_PLATFORM_ID = os.environ.get(
     'AMAZON_BEDROCK_AGENTCORE_PLATFORM_ID',
     'amazon-bedrock-agentcore',
 )
 
 # Baseline framework auto-assigned to every newly discovered agent; mirrors the
-# FLOWAMP_BASELINE row seeded into the AgentTable. agent_compliance_service.
-# add_agent_framework writes the same COMPLIANCE# row, so there are two write paths.
+# FLOWAMP_BASELINE row seeded into the AgentTable.
 _BASELINE_FRAMEWORK_ID = 'FLOWAMP_BASELINE'
 
 # ── Native-platform sync row ─────────────────────────────────────────────────────────
@@ -210,7 +212,7 @@ _scan_state: dict = {
 # (canonical id and ARN, immutable); name / description / runtimeVersion / costCenter
 # from AgentCore at scan time; _action ('add' | 'enrich' | 'refresh'); _existed_before,
 # _existing (snapshot of the existing INFO row) and _humanVerified (fields the portal
-# locked); and the LLM-filled enrichment slots displayName / category / riskTier /
+# locked); and the LLM-filled enrichment slots displayName / riskTier /
 # capabilities / suggestedOwner.
 
 # ---------------------------------------------------------------------------
@@ -264,8 +266,7 @@ _reset_scan_progress()
 # to batch a large fleet), and every cycle re-classifies and re-commits the WHOLE working
 # set, finished agents as refreshes. So the totals are counted as distinct agents, never
 # assigned per cycle (the last cycle would win: "4 of 4 committed" for a 50-agent scan) and
-# never summed (the same agent would count once per cycle). Only these helpers write them;
-# test_progress_counters_are_only_written_through_the_accounting_helpers enforces that.
+# never summed (the same agent would count once per cycle). Only these helpers write them.
 
 def _note_classified(record_ids) -> None:
     """A stage-1 pass classified these agents; widen the scan's working set."""
@@ -332,6 +333,80 @@ def _sentinel_table():
         _sentinel_table_handle = boto3.resource(
             'dynamodb', region_name=_region).Table(_agent_table_name)
     return _sentinel_table_handle
+
+
+# Discovery events on the Activity page (GET /events lists every EVENT# row). Same row shape and
+# 90-day TTL as data-handler's write_event and the discovery-handler Lambda's
+# _write_discovery_event; separate bundles, so the writer is duplicated rather than shared.
+_DISCOVERY_EVENT_TTL_DAYS = 90
+_DISCOVERY_ACTOR = 'discovery-scanner'
+_RUN_SEVERITY = {'ok': 'info', 'partial': 'warning', 'error': 'error'}
+
+
+def _write_discovery_event(table, agent_id: str, event_type: str, payload: dict,
+                           severity: str = 'info') -> None:
+    """Append one EVENT# row. Never raises: an audit row is a record of discovery, and losing
+    one must not fail a commit or mark a durable record as failed. Logged by exception type."""
+    try:
+        import uuid
+        event_id = str(uuid.uuid4())
+        ts = _now_iso()
+        table.put_item(Item=_sanitize_for_ddb({
+            'agentId': agent_id or 'system',
+            'sk': f'EVENT#{ts}#{event_id}',
+            'eventId': event_id,
+            'eventType': event_type,
+            'timestamp': ts,
+            'payload': payload or {},
+            'ttl': int(time.time()) + _DISCOVERY_EVENT_TTL_DAYS * 86400,
+            'actor': _DISCOVERY_ACTOR,
+            'severity': severity,
+        }))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('Could not write %s event for %s: %s',
+                       event_type, agent_id, type(exc).__name__)
+
+
+def _lifecycle_event_payload(agent_id: str, previous: str, new: str, reason: str,
+                             name: str = '', account: str = '', runtime: str = '') -> dict:
+    """Payload of a discovery-written `lifecycle_change` event.
+
+    The scanner already recorded both discovery transitions (none -> pending-review, and
+    -> inactive) under `lifecycle_change` via flowamp_tools.log_lifecycle_change, and
+    data-handler uses it for operator transitions, so it is reused rather than adding
+    agent_discovered / agent_inactivated. Same keys as log_lifecycle_change, plus what a reader
+    of the Activity page needs to place the agent. Matches the Lambda's helper of this name.
+    """
+    return {
+        'entityType': 'agent', 'entityId': agent_id,
+        'previousState': previous, 'newState': new, 'reason': reason,
+        'name': name, 'platform': _NATIVE_PLATFORM_ID, 'account': account,
+        'source': 'discovery-scanner', 'runtime': runtime,
+    }
+
+
+def _write_scan_run_event(status: str, error: str = '', summary: str = '') -> None:
+    """One `discovery_run` event per scan invocation, with the status and summary just stamped
+    on the native connector row, so the Activity page and the tile agree."""
+    p = _scan_progress
+    incomplete = not p.get('full_listing', True) or bool(p.get('listing_error'))
+    try:
+        table = _sentinel_table()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('Could not write discovery_run event: %s', type(exc).__name__)
+        return
+    _write_discovery_event(table, 'system', 'discovery_run', {
+        'platform': _NATIVE_PLATFORM_ID,
+        'status': status,
+        'summary': summary,
+        'error': error or '',
+        'found': p.get('discovered', 0),
+        'new': p.get('new', 0),
+        'enriched': p.get('enriched', 0),
+        'refreshed': p.get('refreshed', 0),
+        'inactivated': p.get('inactivated', 0),
+        'warnings': len(p.get('record_errors') or []) + (1 if incomplete else 0),
+    }, severity=_RUN_SEVERITY.get(status, 'info'))
 
 
 def _record_scan_outcome(status: str, error: str = '', summary: str = '') -> None:
@@ -416,23 +491,29 @@ def _record_terminal_scan_outcome(error: BaseException | None = None) -> None:
     returning here would leave 'running' on the row indefinitely, which is the
     looks-in-flight-forever state this row exists to rule out.
     """
+    def _stamp(status, error='', summary=''):
+        # Every terminal exit also writes the scan's `discovery_run` event, so a scan that
+        # failed to start or died mid-flight appears on the Activity page as well as the tile.
+        _record_scan_outcome(status, error=error, summary=summary)
+        _write_scan_run_event(status, error=error, summary=summary)
+
     if not _scan_progress['scan_started']:
         # Before the scan_requested check: start_discovery_scan itself stamped 'running' for
         # this failure, so any caller (a CLI or console test, not only the invoker) must get
         # a terminal status here, or the row reads 'running' forever.
         if _scan_progress.get('listing_error') and error is None:
-            _record_scan_outcome(
+            _stamp(
                 'error', error=_scan_progress['listing_error'],
                 summary="Could not list this account's agents; nothing was scanned")
             return
         if not _scan_progress.get('scan_requested'):
             return
         if error is not None:
-            _record_scan_outcome(
+            _stamp(
                 'error', error=f'{type(error).__name__}: {error}',
                 summary='A discovery scan was requested but failed before it started.')
         else:
-            _record_scan_outcome(
+            _stamp(
                 'error',
                 summary='A discovery scan was requested but the scanner ended its turn '
                         'without starting one.')
@@ -515,7 +596,7 @@ def _record_terminal_scan_outcome(error: BaseException | None = None) -> None:
             f'{committed} committed ({_scan_counts_phrase()})'
         )
 
-    _record_scan_outcome(status, error=err_text, summary=summary)
+    _stamp(status, error=err_text, summary=summary)
 
 
 # Fields the agent may not mutate via set_enrichment_fields: either AgentTable key
@@ -526,54 +607,15 @@ _IMMUTABLE_FIELDS = frozenset({
 })
 
 # Fields the agent may set on the in-memory record. Anything outside this set is
-# rejected by set_enrichment_fields.
+# rejected by set_enrichment_fields. Not `category`: operators own it (see
+# _ENRICHMENT_FIELDS).
 _ENRICHABLE_FIELDS = frozenset({
-    'displayName', 'category', 'riskTier', 'capabilities', 'suggestedOwner',
+    'displayName', 'riskTier', 'capabilities', 'suggestedOwner',
     'description', 'invocable',
 })
 
-# Fallback category ids, used only when the FLOWAMP_CATEGORIES sentinel row is
-# unreadable (e.g. unit tests where it has not been seeded). The sentinel is the
-# source of truth; set_enrichment_fields prefers whatever it returns.
-_FALLBACK_CATEGORY_IDS = frozenset({
-    'grid-ops', 'safety', 'finance', 'asset-mgmt',
-    'trading', 'platform', 'customer-ops', 'other',
-})
-
-# Cached sentinel response: entries are the dicts from
-# AgentTable[FLOWAMP_CATEGORIES][CONFIG].categories, typically {id, name, icon?,
-# color?}. Populated lazily by get_agent_categories.
-_categories_cache: list[dict] | None = None
-
 _VALID_RISK_TIERS = frozenset({'low', 'medium', 'high', 'critical'})
 
-
-def _read_categories_sentinel() -> list[dict]:
-    """Read the FLOWAMP_CATEGORIES sentinel row. Returns [] on any failure
-    so callers can fall back to the hardcoded list."""
-    try:
-        dynamodb = boto3.resource('dynamodb', region_name=_region)
-        table = dynamodb.Table(_agent_table_name)
-        item = table.get_item(
-            Key={'agentId': 'FLOWAMP_CATEGORIES', 'sk': 'CONFIG'},
-        ).get('Item') or {}
-        cats = item.get('categories') or []
-        return [c for c in cats if isinstance(c, dict) and c.get('id')]
-    except Exception:
-        logger.warning('Unable to read FLOWAMP_CATEGORIES sentinel')
-        return []
-
-
-def _valid_category_ids() -> frozenset[str]:
-    """Return the accepted category ids: sentinel first, hardcoded fallback second.
-
-    Caches the sentinel read so later set_enrichment_fields calls cost nothing."""
-    global _categories_cache
-    if _categories_cache is None:
-        _categories_cache = _read_categories_sentinel()
-    if _categories_cache:
-        return frozenset(c['id'] for c in _categories_cache)
-    return _FALLBACK_CATEGORY_IDS
 
 # Tokens stripped when deriving a human-friendly displayName from a raw runtime
 # name: title-case nouns, no env suffix, no trailing '_runtime'/'_lambda'/etc.
@@ -806,18 +848,25 @@ def _read_cost_center_tag(runtime_arn: str) -> str:
 
 
 def _write_agent_tags(runtime_arn: str, agent_id: str, cost_center: str) -> None:
-    """Write flowamp:agentId and (if set) flowamp:cost-center tags to the runtime."""
+    """Add the flowamp:agentId and (if set) flowamp:cost-center tags the runtime does not carry yet."""
     # Classic agents are tagged through bedrock:TagResource, which this role does not hold:
     # discovery stays read-only on the Classic inventory. A Classic agent therefore gets no
     # flowamp:agentId tag and so no Cost Explorer attribution, though it is still audited.
     if not _is_agentcore_runtime_arn(runtime_arn):
         return
+    # Only missing tags are written. A value already on the resource is the owner's (or an
+    # earlier scan's) and is kept: replacing a flowamp:agentId an owner set would move the
+    # agent's Cost Explorer spend to a new key from that day on, and the collector attributes
+    # spend by whatever value the tag holds, so there is no need for it to match the name.
     try:
-        tags = {'flowamp:agentId': agent_id}
-        if cost_center:
-            tags['flowamp:cost-center'] = cost_center
         ctrl = boto3.client('bedrock-agentcore-control', region_name=_region)
-        ctrl.tag_resource(resourceArn=runtime_arn, tags=tags)
+        existing = ctrl.list_tags_for_resource(resourceArn=runtime_arn).get('tags') or {}
+        wanted = {'flowamp:agentId': agent_id}
+        if cost_center:
+            wanted['flowamp:cost-center'] = cost_center
+        tags = {k: v for k, v in wanted.items() if not existing.get(k)}
+        if tags:
+            ctrl.tag_resource(resourceArn=runtime_arn, tags=tags)
     except Exception:
         logger.warning('Unable to write tags')
 
@@ -938,6 +987,11 @@ def list_agent_runtimes() -> str:
 
     # ── Harnesses first, so their backing runtimes can be excluded below ──
     harness_backing_names = set()
+    # Backing-runtime name -> its agentRuntimeArn, filled at the skip point in the runtime
+    # pass and attached to each harness afterwards as `backingRuntimeArn`. AWS Agent Registry
+    # detects a harness as its backing runtime (`harness_<name>-<id>`), so without this ARN a
+    # registry record for a harness cannot be joined to the harness row.
+    harness_backing_arns: dict = {}
     try:
         harness_token = None
         while True:
@@ -947,7 +1001,9 @@ def list_agent_runtimes() -> str:
                 h_name = h.get('harnessName') or h.get('harnessId', '')
                 harness_backing_names.add(f"harness_{h_name}")
                 agents.append({
-                    'agentRuntimeArn': h.get('harnessArn', h.get('arn', '')),
+                    # HarnessSummary's field is `arn` (botocore bedrock-agentcore-control
+                    # 2023-06-05); `harnessArn` is kept only as a fallback.
+                    'agentRuntimeArn': h.get('arn') or h.get('harnessArn', ''),
                     'agentRuntimeId': h.get('harnessId', h_name),
                     'agentRuntimeName': h_name,
                     'agentRuntimeVersion': str(h.get('harnessVersion', '') or ''),
@@ -1046,6 +1102,9 @@ def list_agent_runtimes() -> str:
                     not _scan_health['harness_ok'] and rt_name.startswith('harness_')
                 ):
                     logger.info("skipping harness-backing runtime %s", rt_name)
+                    # Skipped as an agent, but its ARN is kept for the harness it backs.
+                    if rt.get('agentRuntimeArn'):
+                        harness_backing_arns[rt_name] = rt['agentRuntimeArn']
                     continue
                 rt['flowampRuntimeLabel'] = 'AgentCore Runtime'
                 agents.append(rt)
@@ -1065,6 +1124,15 @@ def list_agent_runtimes() -> str:
             })
 
     logger.info("list_agent_runtimes: %d runtime(s) returned", len(agents))
+
+    # Attached after the runtime pass because a harness's backing runtime can sit on any
+    # page of ListAgentRuntimes. Matched by exact name, so nothing is attached on the
+    # prefix-fallback path (no harnesses were listed there).
+    for item in agents:
+        if item.get('flowampRuntimeLabel') == 'AgentCore Harness':
+            backing_arn = harness_backing_arns.get(f"harness_{item.get('agentRuntimeName', '')}")
+            if backing_arn:
+                item['backingRuntimeArn'] = backing_arn
 
     # Ensure every item exposes a clean 'agentRuntimeName' (no AWS-appended suffix)
     # so callers can pass it straight to upsert_agent without re-deriving it.
@@ -1091,20 +1159,6 @@ def get_agent_catalog(status_filter: str = 'all') -> str:
     status = None if status_filter == 'all' else status_filter
     items = _list_active_agents(status=status)
     return json.dumps(items, default=str)
-
-
-@tool
-def get_agent_categories() -> str:
-    """Return the canonical agent categories from the FLOWAMP_CATEGORIES sentinel row.
-
-    This is the live source of truth, managed via the Governance UI. Always call it
-    before set_enrichment_fields so you pass a current `id` rather than a guess.
-    Returns JSON: {"items": [{id, name, icon?, color?}, ...], "count": N}.
-    """
-    global _categories_cache
-    cats = _read_categories_sentinel()
-    _categories_cache = cats  # refresh cache so set_enrichment_fields agrees
-    return json.dumps({'items': cats, 'count': len(cats)}, default=str)
 
 
 def _assign_baseline_framework(table, agent_id: str, now: str) -> None:
@@ -1191,6 +1245,9 @@ def upsert_agent(agent_runtime_arn: str, agent_runtime_name: str,
             'discoveredAt': now,
             'name': agent_runtime_name,
             'runtimeId': agent_runtime_arn,
+            # Registry join key, as on the commit path (_classify_record).
+            **({'platformArn': agent_runtime_arn}
+               if str(agent_runtime_arn).startswith('arn:') else {}),
             'description': description,
             'runtimeVersion': runtime_version,
             # FinOps tag taxonomy defaults; operators update these via PATCH /agents/{id}
@@ -1258,6 +1315,11 @@ def upsert_agent(agent_runtime_arn: str, agent_runtime_name: str,
         return json.dumps({'isNew': False, 'agentId': agent_id_key})
 
 
+# Statuses discovery never turns into 'inactive': the agent is already inactive, or a human made a
+# final decision (rejected, decommissioned) that absence from a listing must not override.
+_NOT_INACTIVATABLE = frozenset({'inactive', 'rejected', 'decommissioned'})
+
+
 @tool
 def mark_agent_inactive(agent_id: str, previous_status: str = 'active', work_item_id: str = '') -> str:
     """Mark an agent inactive in AgentTable because it was absent from the live scan.
@@ -1309,24 +1371,40 @@ def mark_agent_inactive(agent_id: str, previous_status: str = 'active', work_ite
         logger.info(msg)
         return json.dumps({'agentId': agent_id, 'error': msg})
 
+    # A rejected or decommissioned agent keeps that decision, whatever the scan saw.
+    previous_status = existing.get('status') or previous_status
+    if previous_status in _NOT_INACTIVATABLE:
+        msg = f'Not inactivating {agent_id}: its status is {previous_status}'
+        logger.info(msg)
+        return json.dumps({'agentId': agent_id, 'error': msg})
+
     # Clear the platform status alongside the governance one: the agent is absent from a
     # scan known to have succeeded, so leaving 'running' would make the drift matrix report
     # "inactive but still serving traffic" for a deleted agent. 'not-found' is recorded raw
-    # so the detail view can explain why the status is unknown.
-    table.update_item(
-        Key={'agentId': agent_id, 'sk': 'INFO'},
-        UpdateExpression=(
-            'SET #s = :inactive, platformStatus = :pstatus, platformStatusRaw = :praw, '
-            'platformStatusAt = :pat'
-        ),
-        ExpressionAttributeNames={'#s': 'status'},
-        ExpressionAttributeValues={
-            ':inactive': 'inactive',
-            ':pstatus': _PLATFORM_STATUS_UNKNOWN,
-            ':praw': 'not-found',
-            ':pat': _now_iso(),
-        },
-    )
+    # so the detail view can explain why the status is unknown. Conditional on the status not
+    # having become final since it was read, so a rejection made during the scan is kept.
+    try:
+        table.update_item(
+            Key={'agentId': agent_id, 'sk': 'INFO'},
+            UpdateExpression=(
+                'SET #s = :inactive, platformStatus = :pstatus, platformStatusRaw = :praw, '
+                'platformStatusAt = :pat'
+            ),
+            ConditionExpression='attribute_exists(agentId) AND NOT (#s IN (:inactive, :rejected, :decom))',
+            ExpressionAttributeNames={'#s': 'status'},
+            ExpressionAttributeValues={
+                ':inactive': 'inactive', ':rejected': 'rejected', ':decom': 'decommissioned',
+                ':pstatus': _PLATFORM_STATUS_UNKNOWN,
+                ':praw': 'not-found',
+                ':pat': _now_iso(),
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        if (getattr(exc, 'response', None) or {}).get('Error', {}).get('Code') == 'ConditionalCheckFailedException':
+            msg = f'Not inactivating {agent_id}: its status changed during the scan'
+            logger.info(msg)
+            return json.dumps({'agentId': agent_id, 'error': msg})
+        raise
     # Write a REVIEW# row so the Review History tab shows this scanner-driven
     # inactivation alongside reviewer actions and admin decommissions.
     now = _now_iso()
@@ -1344,14 +1422,11 @@ def mark_agent_inactive(agent_id: str, previous_status: str = 'active', work_ite
         })
     except Exception as exc:
         logger.error('mark_agent_inactive: REVIEW# row write failed agent=%s: %s', agent_id, exc)
-    log_lifecycle_change(
-        entity_type='agent',
-        entity_id=agent_id,
-        previous_state=previous_status,
-        new_state='inactive',
-        reason='Agent absent from AgentCore list-agents response',
-        operator_id=_agent_id,
-    )
+    _write_discovery_event(table, agent_id, 'lifecycle_change', _lifecycle_event_payload(
+        agent_id, previous_status, 'inactive', 'Agent absent from AgentCore list-agents response',
+        name=existing.get('name', ''),
+        account=(existing.get('platformMetadata') or {}).get('accountId', ''),
+        runtime=existing.get('runtime', '')), severity='warning')
 
     if work_item_id:
         add_work_item_task(
@@ -1521,7 +1596,7 @@ def _probe_invocable(runtime_arn: str) -> bool | None:
     reachable via SigV4 SDK calls (boto3 / API Lambda).
 
     ``GetAgentRuntime`` expects the bare ``agentRuntimeId`` (the suffixed runtime name,
-    e.g. ``flowamp_orchestration_agent_dev-ofYZpKEzg8``), not the full ARN. Passing the
+    e.g. ``my_agent-AbCdEf1234``), not the full ARN. Passing the
     ARN fails with AccessDeniedException regardless of IAM permissions.
     """
     # Classic agents have no AgentCore authorizer config to probe. None rather than
@@ -1594,6 +1669,15 @@ def _classify_record(arn: str, live_data: dict, existing: dict | None) -> dict:
     record = {
         'agentId': _derived_id,
         'runtimeId': arn,
+        # The source resource's ARN, under one name across every AWS surface (runtime,
+        # harness, Classic) and both discovery implementations, so AWS Agent Registry
+        # records (provenance sourceId = that ARN) join exactly. Duplicates runtimeId on
+        # this path; runtimeId is kept for existing readers. Only ever an ARN: stage 1
+        # falls back to a bare id when a listing carries no ARN.
+        'platformArn': arn if str(arn).startswith('arn:') else '',
+        # Harnesses only: the `harness_<name>` runtime AgentCore runs the harness on,
+        # which is what AWS Agent Registry detects.
+        'backingRuntimeArn': live_data.get('backingRuntimeArn', '') or '',
         'name': _live_name or _derived_id,
         'description': live_data.get('description', '') or existing.get('description', ''),
         'runtimeVersion': live_data.get('agentRuntimeVersion', ''),
@@ -1607,7 +1691,6 @@ def _classify_record(arn: str, live_data: dict, existing: dict | None) -> dict:
         # The LLM may fill any of these via set_enrichment_fields. Pre-seeded from the
         # existing row so the LLM can see current values.
         'displayName': existing.get('displayName', ''),
-        'category': existing.get('category', ''),
         'riskTier': existing.get('riskTier', ''),
         'capabilities': existing.get('capabilities', ''),
         'suggestedOwner': existing.get('suggestedOwner', ''),
@@ -1639,7 +1722,7 @@ def start_discovery_scan(work_item_id: str = '') -> str:
 
     Lists live agents, loads existing AgentTable rows, and classifies every agent:
       - add:        new runtime, not in catalog
-      - enrich:     existing row missing displayName/category/riskTier/etc.
+      - enrich:     existing row missing displayName/riskTier/etc.
       - refresh:    existing row complete; will only bump lastDiscoveredAt
       - inactivate: catalog row absent from the live scan
 
@@ -1670,8 +1753,8 @@ def start_discovery_scan(work_item_id: str = '') -> str:
             text='Starting Stage 1: AgentCore scan + catalog analysis',
         )
 
-    # TODO(DISC-BEHAVIOR-001): scope is this account's native AWS surfaces only. When
-    # multi-platform connectors land, dispatch by platform here.
+    # Scope is this account's native AWS surfaces only; other platforms are read by the
+    # discovery-handler Lambda's connectors.
     live_runtimes_json = list_agent_runtimes()
     live_data = json.loads(live_runtimes_json)
     if isinstance(live_data, dict) and 'error' in live_data:
@@ -1708,6 +1791,7 @@ def start_discovery_scan(work_item_id: str = '') -> str:
     _scan_state['inactivate'] = []
     _scan_state['stamp_invocable_false'] = []
     _scan_state['started_at'] = _now_iso()
+    _scan_state.pop('manual_index', None)   # re-read at commit: records may be registered since
     _scan_state['completed_scan'] = False
     _scan_state['work_item_id'] = work_item_id
 
@@ -1763,7 +1847,10 @@ def start_discovery_scan(work_item_id: str = '') -> str:
         # Re-keying it is a separate dedupe concern.
         if record.get('runtimeId') and record.get('runtimeId') in live_runtime_arns:
             continue
-        if record.get('status') == 'inactive':
+        # Absence never overrides a final human decision: a rejected or decommissioned agent stays
+        # that way. Inactivating it would also make it re-activatable (inactive -> active is a
+        # legal transition), bypassing the rejection.
+        if record.get('status') in _NOT_INACTIVATABLE:
             continue
         if _environment == 'dev' and 'DEMO' in (record.get('description') or ''):
             continue
@@ -1881,7 +1968,6 @@ def get_pending_enrichments() -> str:
             'missingFields': r.get('_missing', []),
             'humanVerifiedFields': r['_humanVerified'],
             'currentDisplayName': r['displayName'],
-            'currentCategory': r['category'],
             'currentRiskTier': r['riskTier'],
             'currentCapabilities': r['capabilities'],
             'currentSuggestedOwner': r['suggestedOwner'],
@@ -2004,11 +2090,7 @@ def enrich_with_naming_convention(agent_id: str) -> str:
 
 def _validate_enrichment_value(field: str, value) -> tuple[bool, str]:
     """Return (ok, message) for a single field/value pair."""
-    if field == 'category':
-        valid = _valid_category_ids()
-        if value not in valid:
-            return False, f"category must be one of {sorted(valid)}"
-    elif field == 'riskTier':
+    if field == 'riskTier':
         if value not in _VALID_RISK_TIERS:
             return False, f"riskTier must be one of {sorted(_VALID_RISK_TIERS)}"
     elif field == 'displayName':
@@ -2026,7 +2108,6 @@ def _validate_enrichment_value(field: str, value) -> tuple[bool, str]:
 def set_enrichment_fields(
     agent_id: str,
     displayName: str = '',
-    category: str = '',
     riskTier: str = '',
     capabilities: str = '',
     suggestedOwner: str = '',
@@ -2040,7 +2121,8 @@ def set_enrichment_fields(
       - agent_id must be in the current scan state
       - any field listed in humanVerifiedFields is skipped silently
       - immutable fields (agentId, runtimeId, status, etc.) cannot be passed
-      - category and riskTier are checked against the canonical enums
+      - riskTier is checked against the canonical enum
+      - there is no category argument: operators own an agent's category
     """
     if agent_id not in _scan_state.get('records', {}):
         return json.dumps({'error': f'Unknown agentId {agent_id} — not in current scan'})
@@ -2048,7 +2130,6 @@ def set_enrichment_fields(
     record = _scan_state['records'][agent_id]
     proposed = {
         'displayName': displayName,
-        'category': category,
         'riskTier': riskTier,
         'capabilities': capabilities,
         'suggestedOwner': suggestedOwner,
@@ -2113,6 +2194,24 @@ def _commit_batch_size() -> int:
     return _DEFAULT_COMMIT_BATCH_SIZE
 
 
+def _manual_record_for(table, record: dict, arn: str, agent_id: str):
+    """(manual INFO row, adopt module) registered by hand for this agent's ARN, or (None, None).
+    The index is read once per scan and cached on _scan_state, which each scan resets."""
+    try:
+        from flowamp_status import adopt
+    except ImportError:  # pragma: no cover - only outside a built bundle
+        return None, None
+    if 'manual_index' not in _scan_state:
+        try:
+            _scan_state['manual_index'] = adopt.load_index(table)
+        except Exception:  # noqa: BLE001
+            logger.warning('Manual records unreadable, none adopted this scan')
+            _scan_state['manual_index'] = {}
+    m = adopt.find_manual(_scan_state['manual_index'], record.get('platformArn'),
+                          record.get('backingRuntimeArn'), arn)
+    return (m, adopt) if m and m.get('agentId') != agent_id else (None, None)
+
+
 def _commit_agent_record(table, agent_id: str, record: dict, now: str,
                          work_item_id: str) -> str:
     """Write one working-set record to AgentTable. Returns 'new' | 'enriched' | 'refreshed'.
@@ -2144,6 +2243,10 @@ def _commit_agent_record(table, agent_id: str, record: dict, now: str,
             'sk': 'INFO',
             'runtimeId': arn,
             'status': 'pending-review',
+            # Registry join keys; see _classify_record.
+            **({'platformArn': record['platformArn']} if record.get('platformArn') else {}),
+            **({'backingRuntimeArn': record['backingRuntimeArn']}
+               if record.get('backingRuntimeArn') else {}),
             'discoveredAt': now,
             'lastDiscoveredAt': now,
             'name': record['name'],
@@ -2158,9 +2261,8 @@ def _commit_agent_record(table, agent_id: str, record: dict, now: str,
             'runtime': runtime_label,
             'platform': 'native',
             'system': system_label,
-            # Default category so the registry never shows a blank; the
-            # enrichment fields applied below overwrite it when one was derived.
-            'category': 'AWS Native',
+            # No `category`: operators own it, and an absent one renders as
+            # Uncategorized. Discovery must not guess a business classification.
             'invocable': False,
             # The platform's run state, shown alongside the governance status
             # above. `platformStatusAt` lets the UI say how old the sample is:
@@ -2197,16 +2299,28 @@ def _commit_agent_record(table, agent_id: str, record: dict, now: str,
             item['aiInferred'] = True
         if cost_center:
             item['costCenter'] = cost_center
+        # A human registered this agent by hand with its platform ARN: take over that record's
+        # fields and decision, then remove it, so the catalog holds one row. Same rule as the
+        # Lambda's upsert_agent (flowamp_status.adopt, shared by both).
+        manual, adopt = _manual_record_for(table, record, arn, agent_id)
+        if manual:
+            item.update(_sanitize_for_ddb(adopt.adopted_fields(manual)))
         table.put_item(Item=item)
+        if manual:
+            try:
+                adopt.retire_manual(table, manual, agent_id, actor='discovery-scanner')
+                _scan_state.get('manual_index', {}).pop(str(manual.get('platformArn') or ''), None)
+            except Exception:  # noqa: BLE001
+                # The discovered row already carries the fields; the manual row is retried next scan.
+                logger.warning('Manual record %s not retired', manual.get('agentId'))
         _assign_baseline_framework(table, agent_id, now)
-        log_lifecycle_change(
-            entity_type='agent',
-            entity_id=arn,
-            previous_state='none',
-            new_state='pending-review',
-            reason='Newly discovered via AgentCore list-agents',
-            operator_id=_agent_id,
-        )
+        # Keyed by agentId, not the ARN that log_lifecycle_change was given here, so the event
+        # lands in the agent's own partition; and wrapped, so a failed audit write can no
+        # longer mark an agent whose INFO row is already durable as a failed record.
+        _write_discovery_event(table, agent_id, 'lifecycle_change', _lifecycle_event_payload(
+            agent_id, 'none', 'pending-review', 'Newly discovered via AgentCore list-agents',
+            name=record['name'], account=item['platformMetadata'].get('accountId', ''),
+            runtime=runtime_label))
         if work_item_id:
             add_work_item_task(
                 work_item_id=work_item_id,
@@ -2255,6 +2369,16 @@ def _commit_agent_record(table, agent_id: str, record: dict, now: str,
     if record.get('runtimeId') and record['_existing'].get('runtimeId') != record['runtimeId']:
         update_parts.append('runtimeId = :rid')
         expr_vals[':rid'] = record['runtimeId']
+    # The registry join keys, backfilled so rows written before they existed get them on
+    # the next scan, and refreshed when a redeploy changes the ARN. Never blanked: a
+    # listing that did not resolve a backing runtime proves nothing about the stored one.
+    if record.get('platformArn') and record['_existing'].get('platformArn') != record['platformArn']:
+        update_parts.append('platformArn = :parn')
+        expr_vals[':parn'] = record['platformArn']
+    if (record.get('backingRuntimeArn')
+            and record['_existing'].get('backingRuntimeArn') != record['backingRuntimeArn']):
+        update_parts.append('backingRuntimeArn = :barn')
+        expr_vals[':barn'] = record['backingRuntimeArn']
     # Backfill platformMetadata for the same reason as the fields above: a row
     # first written without it keeps the registry's Account column blank for
     # agents in this account, the most common case.
@@ -2267,19 +2391,9 @@ def _commit_agent_record(table, agent_id: str, record: dict, now: str,
             'region': _region,
             'runtimeLabel': runtime_label,
         })
-    # Backfill a default category on rows that have none so the registry is not
-    # blank. Skipped when the enrich loop below will set category itself:
-    # two 'category =' clauses in one UpdateExpression are rejected by DynamoDB.
-    enrich_will_set_category = (
-        action == 'enrich'
-        and 'category' not in verified
-        and record.get('category')
-        and record.get('category') != record['_existing'].get('category')
-    )
-    if (not record['_existing'].get('category') and not enrich_will_set_category
-            and 'category' not in verified):
-        update_parts.append('category = :cat')
-        expr_vals[':cat'] = 'AWS Native'
+    # No category backfill: an agent's category is owned by operators, so a row without
+    # one stays Uncategorized until a human sets it, and an existing value is never touched
+    # (nothing below names `category`).
 
     if action == 'enrich':
         ai_applied = False
@@ -2323,6 +2437,39 @@ def _commit_agent_record(table, agent_id: str, record: dict, now: str,
     return outcome
 
 
+def _recompute_operating_status(table, agent_ids, actor: str) -> int:
+    """Re-evaluate the stored operating status of each agent this scan just wrote.
+
+    The status is stored on the INFO row and readers only read it, so it must follow its
+    inputs: every writer of an input recomputes after its own write, or the stored value goes
+    stale until some unrelated writer happens to touch the agent. Called once per agent per
+    run (ids are de-duplicated, order kept), after the writes, never per row mid-loop.
+
+    Never raises. A recompute failure must not fail or roll back the write that preceded it,
+    which is already durable; it is logged by exception type and the next writer of any input
+    of that agent recomputes it again. The import is deferred to here so a bundle missing
+    `flowamp_status` degrades to a logged error rather than a module that cannot load.
+    """
+    try:
+        from flowamp_status.store import NON_AGENT_PREFIXES, recompute
+    except Exception as exc:  # noqa: BLE001
+        logger.error('operating status: flowamp_status unavailable (%s); not recomputed',
+                     type(exc).__name__)
+        return 0
+    done = 0
+    for agent_id in dict.fromkeys(a for a in agent_ids or () if a):
+        # Framework, AOP, access and platform rows share the table but have no status.
+        if str(agent_id).startswith(NON_AGENT_PREFIXES):
+            continue
+        try:
+            recompute(table, agent_id, actor=actor)
+            done += 1
+        except Exception as exc:  # noqa: BLE001
+            logger.warning('operating status recompute failed for %s: %s',
+                           agent_id, type(exc).__name__)
+    return done
+
+
 @tool
 def commit_discovery_scan(work_item_id: str = '') -> str:
     """Stage 3 - flush _scan_state to AgentTable.
@@ -2353,7 +2500,7 @@ def commit_discovery_scan(work_item_id: str = '') -> str:
 
     # Outcome tracking for the finally-block close. close_status flips to 'failure' on
     # the first unhandled exception so the dispatch work item is never left
-    # in-progress until backlog_sweep retries it.
+    # in-progress.
     close_status = 'done'
     close_error_message: str | None = None
     new_count = 0
@@ -2364,6 +2511,10 @@ def commit_discovery_scan(work_item_id: str = '') -> str:
     settled_ids: set = set()
     record_errors: list[str] = []
     summary_json = ''
+    # Agents whose INFO row this call wrote (added, refreshed/enriched or inactivated),
+    # for the operating-status recompute in `finally`.
+    touched: list = []
+    table = None
     # Recorded before the first write so the terminal stamp can distinguish "committed
     # some and then died" from "never got as far as committing".
     _scan_progress['commit_ran'] = True
@@ -2411,6 +2562,7 @@ def commit_discovery_scan(work_item_id: str = '') -> str:
             else:
                 refreshed_count += 1
             committed += 1
+            touched.append(agent_id)
             # The locals above describe this call (the tool's own summary); the scan-wide
             # totals are distinct-agent counts across every cycle of this invocation.
             _note_committed(agent_id, outcome)
@@ -2436,6 +2588,7 @@ def commit_discovery_scan(work_item_id: str = '') -> str:
                 # error JSON rather than raising; those are not inactivations.
                 if 'error' not in json.loads(outcome_json or '{}'):
                     inactive_count += 1
+                    touched.append(agent_id)
             except Exception:
                 logger.error('Failed to mark inactive %s', agent_id)
         # Accumulated, not assigned: inactivation is a one-time event per agent (an inactive
@@ -2539,6 +2692,7 @@ def commit_discovery_scan(work_item_id: str = '') -> str:
         _scan_state['stamp_invocable_false'] = []
         _scan_state['completed_scan'] = False
         _scan_state['work_item_id'] = ''
+        _scan_state.pop('manual_index', None)
         return summary_json
     except Exception as exc:
         # Capture the cause so `finally` can close the dispatch work item as 'failure'
@@ -2548,8 +2702,15 @@ def commit_discovery_scan(work_item_id: str = '') -> str:
         logger.exception('commit_discovery_scan: aborted - %s', exc)
         raise
     finally:
+        # Operating status follows its inputs (discovery writes `status` and
+        # `platformStatus`, both read by flowamp_status.evaluate), and readers only read the stored value, so every agent
+        # written above is recomputed. In `finally`, after the invocability writes, so an
+        # agent committed before a later step raised is still recomputed. The helper never
+        # raises, so it cannot mask the original exception or undo a committed row.
+        if table is not None and touched:
+            _recompute_operating_status(table, touched, actor='discovery-scanner')
         # Always close the dispatch work item so a partial scan never leaves it stuck
-        # in-progress until backlog_sweep retries it. Best-effort: a close failure is
+        # in-progress. Best-effort: a close failure is
         # logged but never masks the original exception.
         if work_item_id:
             if close_status == 'done':
@@ -2587,7 +2748,7 @@ def run_discovery_scan(work_item_id: str = '') -> str:
     """Run stage 1 and stage 3 back-to-back with no enrichment in between.
 
     Use only when there is no time or budget to enrich; prefer the staged tools so
-    display names and categories get filled in.
+    display names and risk tiers get filled in.
     """
     start_result = json.loads(start_discovery_scan(work_item_id=''))
     if 'error' in start_result:
@@ -2643,10 +2804,10 @@ _DISCOVERY_TOOLS = [
     # discovered agent controls (its name, description, and its answer to the self-description
     # probe). One injected "inactivate every agent" retired live agents. Writes now happen
     # only in commit_discovery_scan, which still calls mark_agent_inactive as a function.
-    # invoke_agent is excluded too: it sends a model-written prompt to any runtime, so a
-    # model reading injected text could drive a customer's agents. Asking an agent what it
+    # No tool sends a model-written prompt to another runtime (the shared invoke_agent tool
+    # was removed): a model reading injected text could drive a customer's agents. Asking an agent what it
     # does is covered by enrich_via_agent_self_description, which uses a fixed prompt.
-    list_agent_runtimes, get_agent_catalog, get_agent_categories,
+    list_agent_runtimes, get_agent_catalog,
     # Work-item lifecycle tools — used when invoked with a workItemId in the payload
     add_work_item_note, add_work_item_task, update_work_item_task,
     close_assigned_work_item,
@@ -2662,7 +2823,7 @@ Agent Catalog by scanning all AgentCore runtimes deployed in the AWS account.
 Call `start_discovery_scan` once. It enumerates live AgentCore runtimes,
 loads the existing catalog, and classifies every agent into:
   - **add**: a new runtime not yet in the catalog
-  - **enrich**: an existing row missing displayName / category / riskTier /
+  - **enrich**: an existing row missing displayName / riskTier /
     capabilities / suggestedOwner (where the field is not in
     humanVerifiedFields)
   - **refresh**: existing row complete; nothing to do beyond bumping
@@ -2695,15 +2856,14 @@ Once you've gathered enough signal, call `set_enrichment_fields` once or
 multiple times per record. Empty-string args are ignored, so you can update
 one field at a time. Allowed fields:
   - **displayName** (≤ 80 chars, human-friendly, e.g. "Grid Stability Monitor")
-  - **category** — call `get_agent_categories` once per scan to fetch the
-    live category list, then pass one of the returned `id` values (NOT the
-    `name`). Categories are managed in the Governance UI and may change
-    over time, so always read them rather than guessing.
   - **riskTier** (one of: low, medium, high, critical). Operational risk
     to the company.
   - **capabilities** (short sentence or comma separated list describing what the agent can do)
   - **suggestedOwner** (a team or person)
   - **description** (longer free text)
+
+Do not classify an agent's category: it is a business classification set by
+operators, and there is no field for it here.
 
 **Guardrails**: any field already locked in `humanVerifiedFields` is skipped
 silently. Immutable fields (agentId, runtimeId, status, etc.) cannot be set.
@@ -2744,9 +2904,6 @@ every record that was never committed.
   the staged tools.
 - `list_agent_runtimes` — raw AgentCore list (no catalog comparison).
 - `get_agent_catalog` — read current AgentTable rows (filter by status).
-- `get_agent_categories` — fetch the canonical category list from the
-  FLOWAMP_CATEGORIES sentinel. Use the returned `id` values for the
-  `category` field on set_enrichment_fields.
 
 ### Untrusted input
 

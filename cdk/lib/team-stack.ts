@@ -14,9 +14,12 @@ import * as iam from "aws-cdk-lib/aws-iam";
 import * as events from "aws-cdk-lib/aws-events";
 import * as targets from "aws-cdk-lib/aws-events-targets";
 import * as logs from "aws-cdk-lib/aws-logs";
+import * as sqs from "aws-cdk-lib/aws-sqs";
+import * as lambdaEventSources from "aws-cdk-lib/aws-lambda-event-sources";
+import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 // Harness + Gateway are stable L1/L2s in aws-cdk-lib. The alpha agentcore package is
-// needed only for the two scanner runtimes (which run real Python, so a harness cannot
-// host them) and is imported lazily where they are defined.
+// needed only for the discovery-scanner runtime (which runs real Python, so a harness cannot
+// host it) and is imported lazily where they are defined.
 import * as agentcore from "aws-cdk-lib/aws-bedrockagentcore";
 // AgentCore online-evaluation configs are created at runtime by the eval-provisioner
 // Lambda, not as a CFN resource: the control plane validates at create time that the
@@ -24,8 +27,10 @@ import * as agentcore from "aws-cdk-lib/aws-bedrockagentcore";
 // an agent has run. See the eval-provisioner block below.
 import { Construct } from "constructs";
 import * as path from "path";
-import { assembleAgentBundle } from "./agent-bundle";
+import { assembleAgentBundle, assembleLambdaCode } from "./agent-bundle";
 import { SAMPLE_AGENTS, addSampleHarness } from "./sample-agents";
+import { AiInventory, AI_INVENTORY_CODE } from "./ai-inventory";
+import { enableTraceDelivery } from "./trace-delivery";
 
 /**
  * FlowAMP ("Agent Management Platform").
@@ -34,11 +39,12 @@ import { SAMPLE_AGENTS, addSampleHarness } from "./sample-agents";
  * agent and site assets are sourced from ../assetsSrc.
  *
  * The management agent is an AgentCore harness (model, prompt and gateway tools supplied
- * as configuration) and always deploys. The discovery-scanner and compliance-scanner are
- * AgentCore runtimes, because they are Python programs and a harness runs no custom code.
+ * as configuration) and always deploys. The discovery-scanner is an
+ * AgentCore runtime, because it is a Python program and a harness runs no custom code.
  * The discovery-scanner owns single-account native discovery; the discovery-handler Lambda
  * owns external and cross-account discovery, and takes native discovery back when the
- * scanners are not deployed.
+ * scanner is not deployed. Compliance evidence comes from AWS Security Hub CSPM and AWS Config
+ * conformance packs, read by the discovery-handler; FlowAMP runs no compliance agent of its own.
  *
  * Context flags:
  *   - `deploySampleAgents=true` (default off) adds 3 sample workload harnesses.
@@ -50,8 +56,8 @@ import { SAMPLE_AGENTS, addSampleHarness } from "./sample-agents";
  *   - `enableTransactionSearch=true` (default off) adds Gateway trace delivery. This is
  *     an account-wide setting that moves span ingestion onto CloudWatch pricing; Gateway
  *     request/response logs are delivered either way.
- *   - `deployGovernanceAgents` (default on) the two scanner runtimes. Setting `=false`
- *     stops compliance auditing and drops the LLM enrichment from discovery, and is the
+ *   - `deployGovernanceAgents` (default on) the discovery-scanner runtime. Setting `=false`
+ *     drops the LLM enrichment from discovery, and is the
  *     only way to remove the `uv` synth prerequisite.
  *   - `deployUi` (default on) the S3 + CloudFront web UI. Setting `=false` leaves an
  *     API-only deployment, for accounts whose SCPs forbid CloudFront.
@@ -63,6 +69,17 @@ export class TeamStack extends cdk.Stack {
     const assetsSrc = path.join(__dirname, "..", "..", "assetsSrc");
     const sharedDir = path.join(assetsSrc, "agents", "_shared");
     const bundleStagingRoot = path.join(__dirname, "..", "cdk.out", "agent-bundles");
+    // Handlers that write an input to the operating status recompute it, so they carry the one
+    // copy of the rules (flowamp_status) vendored from _shared rather than their own.
+    const lambdaStagingRoot = path.join(__dirname, "..", "cdk.out", "lambda-bundles");
+    const statusAwareCode = (dir: string) =>
+      lambda.Code.fromAsset(assembleLambdaCode({
+        lambdaDir: path.join(assetsSrc, "lambda", dir),
+        sharedDir,
+        sharedPackages: ["flowamp_status"],
+        stagingRoot: lambdaStagingRoot,
+        bundleName: dir,
+      }));
 
     // ─── Deploy-time context flags ───
     const seedSampleData = this.node.tryGetContext("seedSampleData") === "true";
@@ -78,20 +95,42 @@ export class TeamStack extends cdk.Stack {
     // role in each member account. Elsewhere the connector returns nothing and surfaces a
     // warning in the UI rather than falling back to simulated data.
     const enableOrgDiscovery = this.node.tryGetContext("enableOrgDiscovery") !== "false";
-    // Control Tower's execution role, present in enrolled accounts and trusting the
-    // management account. For an organization without Control Tower, pass
-    // `-c orgDiscoveryRoleName=OrganizationAccountAccessRole`.
-    const orgDiscoveryRoleName = this.node.tryGetContext("orgDiscoveryRoleName") || "AWSControlTowerExecution";
+    // The read-only member role from cdk/member-role/flowamp-org-discovery-role.json, rolled
+    // out by StackSet. Discovery needs three List actions, so it must not default to
+    // AWSControlTowerExecution: that role holds AdministratorAccess in every enrolled account,
+    // behind an API any signed-in user can call. Admin roles still work if passed explicitly,
+    // with a synth warning.
+    const orgDiscoveryRoleName = this.node.tryGetContext("orgDiscoveryRoleName") || "FlowAMPOrgDiscoveryRole";
+    if (["AWSControlTowerExecution", "OrganizationAccountAccessRole"].includes(orgDiscoveryRoleName)) {
+      cdk.Annotations.of(this).addWarningV2(
+        "flowamp:orgDiscoveryAdminRole",
+        `orgDiscoveryRoleName=${orgDiscoveryRoleName} grants FlowAMP administrator access in ` +
+          "every member account. Deploy cdk/member-role/flowamp-org-discovery-role.json and use " +
+          "the default FlowAMPOrgDiscoveryRole instead.",
+      );
+    }
     const orgDiscoveryRegions = this.node.tryGetContext("orgDiscoveryRegions") || "";
-    // The discovery-scanner and compliance-scanner runtimes.
+    // AWS Agent Registry as a discovery source. `hybrid` (default): discovery finds agents and
+    // the registry connector records where each is listed. `scan`: no registry is read. The
+    // registries themselves are runtime configuration on the Sources page; agentRegistryArns
+    // (comma-separated registry ARNs) only seeds the list before an operator first saves one.
+    const discoveryMode = this.node.tryGetContext("discoveryMode") || "hybrid";
+    if (!["hybrid", "scan"].includes(discoveryMode)) {
+      throw new Error(`discoveryMode must be hybrid or scan, got "${discoveryMode}"`);
+    }
+    const agentRegistryArns = this.node.tryGetContext("agentRegistryArns") || "";
+    // Enforcement write access (opt-in). With it, FlowAMP writes its Cedar gate into the policy
+    // engines of the gateways configured on the Enforcement page and attaches the engine where the
+    // gateway has none. Without it, the Enforcement page previews the gate and applies nothing.
+    const enableEnforcementWrite = this.node.tryGetContext("enableEnforcementWrite") === "true";
+    // The discovery-scanner runtime.
     //
     // `-c deployGovernanceAgents=false` removes features, not just resources: discovery
-    // still populates the catalog but loses its LLM enrichment, compliance auditing stops
-    // and the Compliance view stays empty, and the scanner evaluation configs cannot be
-    // created. The UI routes around the absent API routes via
-    // window.DISCOVERY_SCAN_ENABLED / window.COMPLIANCE_SCAN_ENABLED. Chat, the registry,
-    // FinOps, RAI scoring, AOPs and access are unaffected. These are also the only
-    // components needing a direct-code bundle, so this is the only way to drop the `uv`
+    // still populates the catalog but loses its LLM enrichment, and the scanner evaluation
+    // config cannot be created. The UI routes around the absent API route via
+    // window.DISCOVERY_SCAN_ENABLED. Compliance evidence, chat, the registry,
+    // FinOps and RAI scoring are unaffected. It is also the only
+    // component needing a direct-code bundle, so this is the only way to drop the `uv`
     // synth prerequisite.
     const deployGovernanceAgents =
       this.node.tryGetContext("deployGovernanceAgents") !== "false";
@@ -112,9 +151,8 @@ export class TeamStack extends cdk.Stack {
     const deployUi = this.node.tryGetContext("deployUi") !== "false";
 
     // Set inside the core-agents block; wired to API routes below so the UI can
-    // trigger the discovery-scanner and compliance-scanner directly.
+    // trigger the discovery-scanner directly.
     let discoveryScanInvokerFn: lambda.Function | undefined;
-    let complianceScanInvokerFn: lambda.Function | undefined;
     let evalProvisionerFn: lambda.Function | undefined;
 
     // ─── DynamoDB ───
@@ -142,6 +180,9 @@ export class TeamStack extends cdk.Stack {
       code: lambda.Code.fromAsset(path.join(assetsSrc, "lambda", "agent-handler")),
       environment: { AGENT_TABLE_NAME: agentTable.tableName },
       timeout: cdk.Duration.seconds(30),
+      // The chat agent waits on every tool call. Lambda scales CPU with memory, and at 128 MB a
+      // table scan plus JSON shaping took 0.5-1.3 s per call.
+      memorySize: 512,
     });
     agentTable.grantReadData(agentHandlerFn);
 
@@ -165,8 +206,8 @@ export class TeamStack extends cdk.Stack {
 
     // ─── Cognito ───
     // Authenticates the demo UI and gates the API. Self-signup is disabled: the
-    // single demo user ("flowadmin") is seeded by a custom resource below and
-    // its generated password is surfaced as a CfnOutput. Corporate SSO in the UI is
+    // single demo user ("flowadmin") is seeded by a custom resource below, with
+    // its password held in Secrets Manager. Corporate SSO in the UI is
     // a placeholder only, so no UserPoolDomain / hosted UI is provisioned.
     const userPool = new cognito.UserPool(this, "UserPool", {
       signInAliases: { username: true, email: true },
@@ -188,15 +229,38 @@ export class TeamStack extends cdk.Stack {
       authFlows: { userPassword: true, userSrp: true },
     });
 
-    // Seed the single demo user and reset its password on every deploy. The
-    // generated password is returned to CloudFormation and exposed via CfnOutput.
+    // Seed the single demo user. Its password is generated by Secrets Manager at
+    // deploy time, so it never appears in the template, the custom resource
+    // response, or the stack outputs. Returning it from the custom resource was the
+    // previous design and leaked it twice: the Provider framework logs every handler
+    // response (Data included) to CloudWatch Logs, and NoEcho only masks the GetAtt,
+    // which makes it useless as a CfnOutput anyway. Operators read it with the
+    // LoginPasswordCommand output instead.
+    // Every symbol Secrets Manager draws from is on Cognito's accepted list; quotes,
+    // backslash, backtick and space are excluded only so the value survives being
+    // pasted into a shell or a login form.
+    const loginPasswordSecret = new secretsmanager.Secret(this, "LoginPasswordSecret", {
+      description: "Password for the seeded FlowAMP demo UI user (flowadmin).",
+      generateSecretString: {
+        passwordLength: 20,
+        requireEachIncludedType: true,
+        excludeCharacters: "\"'`\\ ",
+      },
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+
     const cognitoSeedUserFn = new lambda.Function(this, "CognitoSeedUserFn", {
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: "index.handler",
       code: lambda.Code.fromAsset(path.join(assetsSrc, "lambda", "cognito-seed-user")),
-      environment: { USER_POOL_ID: userPool.userPoolId, USER_NAME: "flowadmin" },
+      environment: {
+        USER_POOL_ID: userPool.userPoolId,
+        USER_NAME: "flowadmin",
+        PASSWORD_SECRET_ARN: loginPasswordSecret.secretArn,
+      },
       timeout: cdk.Duration.seconds(60),
     });
+    loginPasswordSecret.grantRead(cognitoSeedUserFn);
     cognitoSeedUserFn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: [
@@ -211,9 +275,30 @@ export class TeamStack extends cdk.Stack {
     const cognitoSeedProvider = new cr.Provider(this, "CognitoSeedProvider", {
       onEventHandler: cognitoSeedUserFn,
     });
+    // The secret ARN is a property so that replacing the secret re-runs the seed.
+    // Changing the secret's value out of band does not: set the Cognito password
+    // directly, or redeploy with a change that touches this resource.
     const seedUser = new cdk.CustomResource(this, "CognitoSeedUser", {
       serviceToken: cognitoSeedProvider.serviceToken,
+      properties: { PasswordSecretArn: loginPasswordSecret.secretArn },
     });
+
+    // Admin group: changing connectors and triggering a cross-account sync require it
+    // (discovery-handler checks the cognito:groups claim). Reads stay open to every user.
+    const adminGroupName = "flowamp-admins";
+    const adminGroup = new cognito.CfnUserPoolGroup(this, "AdminGroup", {
+      userPoolId: userPool.userPoolId,
+      groupName: adminGroupName,
+      description: "FlowAMP administrators: connector configuration and organization sync.",
+    });
+    const seedUserAdmin = new cognito.CfnUserPoolUserToGroupAttachment(this, "SeedUserAdminGroup", {
+      userPoolId: userPool.userPoolId,
+      groupName: adminGroupName,
+      username: "flowadmin",
+    });
+    // The user is created by the custom resource, not by CloudFormation, so the attachment
+    // must wait for it as well as for the group.
+    seedUserAdmin.node.addDependency(adminGroup, seedUser);
 
     // ─── Discovery Agent (multi-platform sync) ───
     // The Lambda connector handles external connectors + cross-account ORG discovery.
@@ -234,7 +319,7 @@ export class TeamStack extends cdk.Stack {
       functionName: discoveryFnName,
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: "index.handler",
-      code: lambda.Code.fromAsset(path.join(assetsSrc, "lambda", "discovery-handler")),
+      code: statusAwareCode("discovery-handler"),
       environment: {
         AGENT_TABLE_NAME: agentTable.tableName,
         NATIVE_DISCOVERY_ENABLED: nativeDiscoveryOwnedByLambda ? "true" : "false",
@@ -245,7 +330,16 @@ export class TeamStack extends cdk.Stack {
         SEED_SAMPLE_DATA: seedSampleData ? "true" : "false",
         ORG_DISCOVERY_ENABLED: enableOrgDiscovery ? "true" : "false",
         ORG_DISCOVERY_ROLE_NAME: orgDiscoveryRoleName,
+        ADMIN_GROUP_NAME: adminGroupName,
         ...(orgDiscoveryRegions ? { ORG_DISCOVERY_REGIONS: orgDiscoveryRegions } : {}),
+        DISCOVERY_MODE: discoveryMode,
+        ENFORCEMENT_WRITE_ENABLED: enableEnforcementWrite ? "true" : "false",
+        // The runtime's botocore is 1.42.x in some Regions, which has
+        // no AWS Agent Registry client. The bundle carries that one service model and botocore
+        // loads it from here; see botocore_models/NOTICE. No SDK is vendored.
+        AWS_DATA_PATH: "/var/task/botocore_models",
+        // Empty means "no seed": the first sync adds the READY registries it can find.
+        SEED_REGISTRY_ARNS: agentRegistryArns,
         // The harnesses this stack deploys, so native discovery recognises their backing
         // runtimes (`harness_<name>`) exactly when ListHarnesses is unavailable, instead of
         // guessing from the prefix. Otherwise FlowAMP's own management harness would trip the
@@ -256,6 +350,13 @@ export class TeamStack extends cdk.Stack {
         ].join(","),
       },
       timeout: cdk.Duration.seconds(300),
+      // Headroom for a multi-account sync, not a substitute for sharing sessions. A separate
+      // boto3 session per assumed account costs roughly 10 MB and is freed only by the cyclic
+      // GC, so at the 128 MB default a handful of accounts exhausts memory and the sync stalls
+      // until the timeout. The handler shares one session across accounts (_AssumedSession),
+      // which stays flat as accounts are added; 256 MB leaves margin for more Regions and
+      // larger responses.
+      memorySize: 256,
     });
     agentTable.grantReadWriteData(discoveryFn);
     // Self-invoke: POST /discovery/sync fires an async copy of this function so a
@@ -282,10 +383,129 @@ export class TeamStack extends cdk.Stack {
           // the registry must enumerate them and not just raw runtimes.
           "bedrock-agentcore:ListHarnesses",
           "bedrock-agentcore:GetHarness",
+          // Enforcement coverage (read-only): each agent's execution role and workload identity
+          // template, and every gateway's authorizer and policy engine.
+          "bedrock-agentcore:GetAgentRuntime",
+          "bedrock-agentcore:ListGateways",
+          "bedrock-agentcore:GetGateway",
+          "bedrock-agentcore:ListPolicyEngines",
+          // EKS agents are identified by their service account's Pod Identity role. Only the
+          // clusters and namespaces AWS Agent Registry names are read, so no ListClusters.
+          "eks:ListPodIdentityAssociations",
+          "eks:DescribePodIdentityAssociation",
         ],
         resources: ["*"],
       })
     );
+    // AWS Agent Registry, read only: list registries (for suggestions), describe one, and list
+    // its records. Any account's registry ARN, because a registry shared by AWS RAM is read with
+    // this role's own credentials against the owner's ARN; the share's permission is the real
+    // gate. No record-level reads or writes (write-back is a separate, opt-in phase).
+    if (discoveryMode !== "scan") {
+      discoveryFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ["agent-registry:ListRegistries"],
+          resources: ["*"],
+        })
+      );
+      discoveryFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          // GetRegistryRecord only for manual records, to read customMetadata.flowampPlatformId.
+          // `registry/*` also matches the record ARNs (registry/<id>/record/<id>).
+          actions: [
+            "agent-registry:GetRegistry",
+            "agent-registry:ListRegistryRecords",
+            "agent-registry:GetRegistryRecord",
+          ],
+          resources: [`arn:${this.partition}:agent-registry:*:*:registry/*`],
+        })
+      );
+    }
+    // AgentCore Evaluations inventory (read-only): online configs, batch runs and their scores in
+    // this account; member accounts are read through the org discovery role.
+    discoveryFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "bedrock-agentcore:ListOnlineEvaluationConfigs",
+          "bedrock-agentcore:GetOnlineEvaluationConfig",
+          "bedrock-agentcore:ListBatchEvaluations",
+          "bedrock-agentcore:GetBatchEvaluation",
+          "cloudwatch:ListMetrics",
+          "cloudwatch:GetMetricData",
+        ],
+        resources: ["*"],
+      })
+    );
+    // Compliance evidence (read-only): Security Hub CSPM findings and Config conformance pack
+    // results, joined to agents: FlowAMP reads these rather than evaluating the controls itself.
+    discoveryFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "securityhub:GetFindings",
+          // Drops standards disabled in this account from its findings' standard lists (a finding
+          // keeps naming a disabled standard until its control is next evaluated).
+          "securityhub:GetEnabledStandards",
+          // The same for member accounts the discovery role cannot read: the organization's
+          // central configuration policy for each account (delegated administrator, home Region).
+          "securityhub:GetConfigurationPolicyAssociation",
+          "securityhub:GetConfigurationPolicy",
+          // This account's conformance pack summaries, and which pack each rule belongs to.
+          // Per-resource pack results arrive through Security Hub from every account.
+          "config:DescribeConformancePacks",
+          "config:DescribeConformancePackCompliance",
+          // Native guardrail check: an account-level enforced guardrail covers every model call.
+          "bedrock:ListEnforcedGuardrailsConfiguration",
+        ],
+        resources: ["*"],
+      })
+    );
+    // Enforcement write access, only with -c enableEnforcementWrite=true. Policies: create, update and
+    // read FlowAMP's own gate in this account's policy engines (FlowAMP never deletes a policy).
+    // UpdateGateway attaches an engine to a gateway that has none; it re-sends the gateway's own role,
+    // hence PassRole, limited to passing a role to AgentCore.
+    if (enableEnforcementWrite) {
+      discoveryFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: [
+            "bedrock-agentcore:CreatePolicy",
+            "bedrock-agentcore:UpdatePolicy",
+            "bedrock-agentcore:GetPolicy",
+            "bedrock-agentcore:ListPolicies",
+            "bedrock-agentcore:GetPolicyEngine",
+            // Only to replace one of FlowAMP's own policies that failed to create.
+            "bedrock-agentcore:DeletePolicy",
+          ],
+          resources: [`arn:${this.partition}:bedrock-agentcore:*:${this.account}:policy-engine/*`],
+        })
+      );
+      discoveryFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          // ManageResourceScopedPolicy: creating or updating a policy whose resource is a gateway
+          // (FlowAMP's gate and baseline are scoped to one gateway) is authorized on that gateway.
+          // https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy-permissions.html
+          // ListGatewayTargets / GetGatewayTarget: CreatePolicy validates a gateway-scoped policy
+          // against the gateway's tool schema, which it builds from the targets as the caller.
+          // InvokeGateway: CreatePolicy/UpdatePolicy validate the Cedar statement by calling the
+          // gateway as the caller ("Insufficient permissions to call gateway" otherwise). The gate
+          // always exempts this role, so FlowAMP can still update its gate once it enforces.
+          actions: [
+            "bedrock-agentcore:UpdateGateway",
+            "bedrock-agentcore:ManageResourceScopedPolicy",
+            "bedrock-agentcore:ListGatewayTargets",
+            "bedrock-agentcore:GetGatewayTarget",
+            "bedrock-agentcore:InvokeGateway",
+          ],
+          resources: [`arn:${this.partition}:bedrock-agentcore:*:${this.account}:gateway/*`],
+        })
+      );
+      discoveryFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ["iam:PassRole"],
+          resources: [`arn:${this.partition}:iam::${this.account}:role/*`],
+          conditions: { StringEquals: { "iam:PassedToService": "bedrock-agentcore.amazonaws.com" } },
+        })
+      );
+    }
     // Connector credentials live in Secrets Manager, never in AgentTable: the platform
     // config row holds only the tenant/client ids plus the secret ARN, so no read path can
     // return the credential. This handler writes the secret (via the configuration API)
@@ -337,6 +557,55 @@ export class TeamStack extends cdk.Stack {
           resources: [`arn:aws:iam::*:role/${orgDiscoveryRoleName}`],
         })
       );
+      // The member role template trusts exactly this role (aws:PrincipalArn), so this is
+      // the TrustedRoleArn parameter for the StackSet.
+      new cdk.CfnOutput(this, "OrgDiscoveryCallerRoleArn", {
+        value: discoveryFn.role!.roleArn,
+        description:
+          "TrustedRoleArn for cdk/member-role/flowamp-org-discovery-role.json (deploy it to member accounts by StackSet).",
+      });
+    }
+
+    // AWS Agent Registry events, so a listing change (Draft, Pending Approval, Approved,
+    // Rejected, Deprecated) or a quarantine lands in seconds instead of at the next 6-hourly sync.
+    // The registry emits them to the default bus of the registry owner's account
+    // (https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/registry-eventbridge.html),
+    // so this rule sees registries owned by this account; a registry shared from another account
+    // is covered by the scheduled sync. SQS sits between the rule and the handler so a burst
+    // (auto-detection cataloguing a new account) arrives as a few batches, each record read once,
+    // rather than one Lambda run per event; the handler reports partial batch failures, and what
+    // still fails goes to the dead-letter queue. Deletions and lifted quarantines emit no event:
+    // the scheduled sync stays the backstop for both.
+    if (discoveryMode !== "scan") {
+      const registryEventsDlq = new sqs.Queue(this, "RegistryEventsDlq", {
+        retentionPeriod: cdk.Duration.days(14),
+        encryption: sqs.QueueEncryption.SQS_MANAGED,
+        enforceSSL: true,
+      });
+      const registryEvents = new sqs.Queue(this, "RegistryEventsQueue", {
+        // Six times the function timeout, as Lambda recommends for an SQS event source.
+        visibilityTimeout: cdk.Duration.seconds(1800),
+        retentionPeriod: cdk.Duration.days(4),
+        encryption: sqs.QueueEncryption.SQS_MANAGED,
+        enforceSSL: true,
+        deadLetterQueue: { queue: registryEventsDlq, maxReceiveCount: 3 },
+      });
+      new events.Rule(this, "RegistryRecordEvents", {
+        description: "AWS Agent Registry record state and quarantine changes -> FlowAMP listing update",
+        eventPattern: {
+          source: ["aws.agent-registry"],
+          detailType: events.Match.prefix("Registry Record "),
+        },
+      }).addTarget(new targets.SqsQueue(registryEvents));
+      discoveryFn.addEventSource(
+        new lambdaEventSources.SqsEventSource(registryEvents, {
+          batchSize: 50,
+          maxBatchingWindow: cdk.Duration.seconds(10),
+          reportBatchItemFailures: true,
+          // Two at most, so a burst cannot crowd out the scheduled sync and API calls.
+          maxConcurrency: 2,
+        })
+      );
     }
 
     new events.Rule(this, "DiscoverySyncSchedule", {
@@ -345,6 +614,24 @@ export class TeamStack extends cdk.Stack {
         ? "Sync agents from native AWS, Microsoft Foundry and the cross-account org connector every 6 hours"
         : "Sync Microsoft Foundry + the cross-account org connector every 6 hours (native discovery owned by the AgentCore scanner)",
     }).addTarget(new targets.LambdaFunction(discoveryFn));
+
+    // ─── Operating status sweep (every 15 min) ───
+    // Writers recompute an agent's operating status when they change an input; this catches what
+    // changes with time alone (stale inputs, a budget period reset, days awaiting review) and
+    // repairs any agent a writer failed to recompute.
+    const statusSweeperFn = new lambda.Function(this, "StatusSweeperFn", {
+      runtime: lambda.Runtime.PYTHON_3_12,
+      handler: "index.handler",
+      code: statusAwareCode("status-sweeper"),
+      environment: { AGENT_TABLE_NAME: agentTable.tableName },
+      timeout: cdk.Duration.minutes(5),
+      memorySize: 256,
+    });
+    agentTable.grantReadWriteData(statusSweeperFn);
+    new events.Rule(this, "StatusSweepSchedule", {
+      schedule: events.Schedule.rate(cdk.Duration.minutes(15)),
+      description: "Recompute every agent's operating status (time-based reasons, missed recomputes)",
+    }).addTarget(new targets.LambdaFunction(statusSweeperFn));
 
     // ─── RAI Scorer (daily) ───
     const raiScorerFn = new lambda.Function(this, "RaiScorerFn", {
@@ -377,25 +664,47 @@ export class TeamStack extends cdk.Stack {
     // CE-grouped-by-tag data requires the tag to be activated in Billing (up to ~48h)
     // and real spend to accrue.
     if (enableCostExplorer) {
+      // Cost Explorer in a member account returns only that account's costs, so the collector
+      // reads each account through the org discovery role. That role trusts exactly the discovery
+      // function's execution role (aws:PrincipalArn), so with org discovery on the collector runs
+      // with that same role rather than widening the member role's trust.
+      // Fixed name so the discovery function (the Cost page's Refresh) can be allowed to invoke it
+      // without a reference cycle: the collector runs with the discovery function's own role.
+      const finopsCollectorName = `${cdk.Stack.of(this).stackName}-FinopsCollector`;
       const finopsCollectorFn = new lambda.Function(this, "FinopsCollectorFn", {
+        functionName: finopsCollectorName,
         runtime: lambda.Runtime.PYTHON_3_12,
         handler: "index.handler",
         code: lambda.Code.fromAsset(path.join(assetsSrc, "lambda", "finops-collector")),
-        environment: { AGENT_TABLE_NAME: agentTable.tableName, COST_TAG_KEY },
-        timeout: cdk.Duration.seconds(120),
+        environment: {
+          AGENT_TABLE_NAME: agentTable.tableName,
+          COST_TAG_KEY,
+          ORG_DISCOVERY_ROLE_NAME: enableOrgDiscovery ? orgDiscoveryRoleName : "",
+        },
+        timeout: cdk.Duration.seconds(300),
+        ...(enableOrgDiscovery ? { role: discoveryFn.role } : {}),
       });
       agentTable.grantReadWriteData(finopsCollectorFn);
-      // Cost Explorer is account-wide; ce:* actions do not support resource scoping.
+      // Refresh on demand: POST /discovery/sync {"platforms": ["finops"]} (admin only) starts it.
+      discoveryFn.addEnvironment("FINOPS_COLLECTOR_FN", finopsCollectorName);
+      discoveryFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ["lambda:InvokeFunction"],
+          resources: [`arn:aws:lambda:${this.region}:${this.account}:function:${finopsCollectorName}`],
+        })
+      );
+      // Cost Explorer is account-wide; ce:* actions do not support resource scoping. Tags are read
+      // to learn each agent's cost-allocation tag value, which is what Cost Explorer groups by.
       finopsCollectorFn.addToRolePolicy(
         new iam.PolicyStatement({
-          actions: ["ce:GetCostAndUsage"],
+          actions: ["ce:GetCostAndUsage", "bedrock-agentcore:ListTagsForResource", "sts:GetCallerIdentity"],
           resources: ["*"],
         })
       );
       // Run daily at 03:00 UTC - a few hours after CE finalizes the prior UTC day.
       new events.Rule(this, "FinopsCollectorSchedule", {
         schedule: events.Schedule.cron({ minute: "0", hour: "3" }),
-        description: "Collect real per-agent spend from Cost Explorer (flowamp:agentId tag)",
+        description: "Collect per-agent spend from Cost Explorer in every account with agents (flowamp:agentId tag)",
       }).addTarget(new targets.LambdaFunction(finopsCollectorFn));
 
       // Best-effort activation of the cost-allocation tag (management account only;
@@ -455,98 +764,127 @@ export class TeamStack extends cdk.Stack {
     // calls, so FlowAMP authorizes per user at the API Gateway and Cognito edge.
     const gateway = new agentcore.Gateway(this, "AgentManagementGateway", {
       gatewayName: "flowamp-agent-management",
-      description: "Read-only FlowAMP registry tools (agents, compliance, AOPs, access).",
+      description: "Read-only FlowAMP tools: agents, fleet status, compliance, enforcement, cost and sources.",
       authorizerConfiguration: agentcore.GatewayAuthorizer.usingAwsIam(),
     });
+    // With enforcement write access, FlowAMP may attach a policy engine to this gateway; the
+    // gateway's role then evaluates calls against it.
+    if (enableEnforcementWrite) {
+      gateway.role.addToPrincipalPolicy(
+        new iam.PolicyStatement({
+          actions: [
+            "bedrock-agentcore:GetPolicyEngine",
+            "bedrock-agentcore:AuthorizeAction",
+            "bedrock-agentcore:PartiallyAuthorizeActions",
+          ],
+          resources: [
+            `arn:${this.partition}:bedrock-agentcore:${this.region}:${this.account}:policy-engine/*`,
+            `arn:${this.partition}:bedrock-agentcore:${this.region}:${this.account}:gateway/*`,
+          ],
+        })
+      );
+    }
 
-    // One MCP tool per registry operation. The `description` is what the model reasons
-    // over when choosing a tool, so keep these descriptive rather than terse restatements
-    // of the name. addLambdaTarget grants the gateway role lambda:InvokeFunction on
-    // agentHandlerFn and adds the aws:SourceAccount / aws:SourceArn confused-deputy
-    // conditions.
-    const agentIdProperty = {
-      agentId: {
-        type: agentcore.SchemaDefinitionType.STRING,
-        description: "The unique identifier of the agent, for example service-health-monitor.",
-      },
-    };
-    const noInput = { type: agentcore.SchemaDefinitionType.OBJECT, properties: {} };
+    // Read-only MCP tools for the management agent (agent-handler). Few tools, each built around a
+    // question operators ask, with descriptions that say when to use it and what it returns: the
+    // description is what the model reasons over when choosing a tool. addLambdaTarget grants the
+    // gateway role lambda:InvokeFunction on agentHandlerFn and adds the aws:SourceAccount /
+    // aws:SourceArn confused-deputy conditions.
+    const S = agentcore.SchemaDefinitionType;
+    const str = (description: string) => ({ type: S.STRING, description });
+    const agentRef = str("The agent's id (agentId) or its display name, e.g. sample_claims_triage.");
+    const noInput = { type: S.OBJECT, properties: {} };
 
     gateway.addLambdaTarget("AgentManagementTarget", {
       gatewayTargetName: "agent-management",
-      description: "FlowAMP registry read API backed by the agent-handler Lambda.",
+      description: "FlowAMP read-only governance API backed by the agent-handler Lambda.",
       lambdaFunction: agentHandlerFn,
       toolSchema: agentcore.ToolSchema.fromInline([
         {
           name: "listAgents",
           description:
-            "List all registered AI agents across all platforms. Returns agents from " +
-            "native (AWS), Microsoft, Okta, and MuleSoft platforms. Optionally filter by platform.",
+            "List agents in the FlowAMP catalog, worst operating status first, one compact row each " +
+            "(name, operating status and its main reason, authorization, platform, account, owner). " +
+            "Use for questions that span many agents or need filtering; use getAgent for one agent and " +
+            "getFleetSummary for counts. Returns total and truncated so you know when the list is partial.",
           inputSchema: {
-            type: agentcore.SchemaDefinitionType.OBJECT,
+            type: S.OBJECT,
             properties: {
-              platform: {
-                type: agentcore.SchemaDefinitionType.STRING,
-                description:
-                  "Filter by platform: native, microsoft, okta, mulesoft. Omit for all platforms.",
-              },
+              operatingStatus: str("Only agents in this status: violation, blocked, unapproved, stopped, attention or operating."),
+              platform: str("Only this platform: native (this AWS account), aws-org (member accounts), agent-registry, microsoft."),
+              account: str("Only agents in this 12-digit AWS account."),
+              owner: str("Only agents whose owner contains this text."),
+              query: str("Only agents whose name or description contains this text."),
+              limit: { type: S.NUMBER, description: "Maximum rows, 1-200 (default 50)." },
             },
           },
         },
         {
           name: "getAgent",
-          description: "Get full details for one agent by its ID.",
+          description:
+            "Everything FlowAMP knows about one agent: operating status with every reason, authorization, " +
+            "registry listing, platform run state, owner, account, enforcement coverage (whether the gate can " +
+            "identify it), compliance summary, 30-day cost and Responsible AI score. Use to explain why an " +
+            "agent is in its status or what to do about it. Accepts an id or a name; an ambiguous name returns candidates.",
+          inputSchema: { type: S.OBJECT, properties: { agent: agentRef }, required: ["agent"] },
+        },
+        {
+          name: "getFleetSummary",
+          description:
+            "Fleet totals: agents by operating status, by authorization (a person's approval, which is not the " +
+            "same as operating), by platform and by AWS account, plus the most common status reasons. Use for " +
+            "'how many', 'how healthy is the fleet' and overview questions.",
+          inputSchema: noInput,
+        },
+        {
+          name: "getCompliance",
+          description:
+            "Fleet compliance from AWS Security Hub, AWS Config conformance packs (NIST AI RMF, EU AI Act) and " +
+            "FlowAMP governance checks: per framework how many agents are evaluated and passing, which agents are " +
+            "blocked by compliance and by which checks, the most common failing checks, and the operator's " +
+            "blocking list. Use getAgentCompliance for one agent's detail.",
           inputSchema: {
-            type: agentcore.SchemaDefinitionType.OBJECT,
-            properties: agentIdProperty,
-            required: ["agentId"],
+            type: S.OBJECT,
+            properties: { framework: str("Only frameworks whose name contains this text, e.g. NIST or EU AI Act.") },
           },
         },
         {
-          name: "getAgentMetrics",
+          name: "getAgentCompliance",
           description:
-            "Get performance and cost metrics for one agent: requests, errors, " +
-            "response time, monthly cost, cost per invocation, and utilization.",
+            "One agent's compliance evidence, one row per check (a rule reported by both Security Hub and a " +
+            "conformance pack is one check): result, severity, whether it blocks the agent, the frameworks and " +
+            "framework controls it maps to, and its sources. Failing checks first.",
+          inputSchema: { type: S.OBJECT, properties: { agent: agentRef }, required: ["agent"] },
+        },
+        {
+          name: "getEnforcement",
+          description:
+            "The FlowAMP gate: for each enforced AgentCore gateway its mode (LOG_ONLY records, ENFORCE denies), " +
+            "apply status and how many agents it allows; how many agents the gate can identify (coverage status " +
+            "counts); and how many are currently denied by policy. Use for 'is approve/deny enforced' questions.",
+          inputSchema: noInput,
+        },
+        {
+          name: "getCosts",
+          description:
+            "Agent spend from AWS Cost Explorer over the last N days, grouped by agent, AWS account or cost " +
+            "component (model inference, agent compute, tool execution, storage, other), largest first. Model token " +
+            "cost is usually not attributed to agents; say so when it matters.",
           inputSchema: {
-            type: agentcore.SchemaDefinitionType.OBJECT,
-            properties: agentIdProperty,
-            required: ["agentId"],
+            type: S.OBJECT,
+            properties: {
+              days: { type: S.NUMBER, description: "Window in days, 1-90 (default 30)." },
+              groupBy: str("agent (default), account or component."),
+              limit: { type: S.NUMBER, description: "Maximum rows (default 10)." },
+            },
           },
         },
         {
-          name: "listCompliance",
+          name: "listSources",
           description:
-            "List all compliance frameworks and scores, such as ISO 27001, GDPR, SOC 2, " +
-            "and NIST AI RMF, with score, status, last audit date, and control details.",
-          inputSchema: noInput,
-        },
-        {
-          name: "listAOPs",
-          description:
-            "List all Agent Operating Policies with ID, name, status, assigned agents, " +
-            "execution count, success rate, owner, and trigger condition.",
-          inputSchema: noInput,
-        },
-        {
-          name: "listAccess",
-          description:
-            "List the access control matrix: user roles and their permissions across the " +
-            "agent categories Operations, Asset & Infrastructure, Finance, Security, and Customer.",
-          inputSchema: noInput,
-        },
-        {
-          name: "listPlatforms",
-          description:
-            "List all connected agent platforms with agent count, active count, " +
-            "total monthly cost, and average Responsible AI score.",
-          inputSchema: noInput,
-        },
-        {
-          name: "getCrossPlatformSummary",
-          description:
-            "Get aggregated metrics across all platforms: total agent count, total cost, " +
-            "average Responsible AI score, error totals, and per-platform breakdown. " +
-            "This is the single-pane-of-glass summary.",
+            "The connectors FlowAMP reads (this account, AWS Organizations, AWS Agent Registry, Microsoft " +
+            "Foundry, compliance evidence, enforcement coverage) with each one's last sync time, status, summary " +
+            "and error. Use when data looks missing or stale.",
           inputSchema: noInput,
         },
       ]),
@@ -907,7 +1245,7 @@ export class TeamStack extends cdk.Stack {
           // budget per call against the account's token quota, which throttles far earlier
           // than real usage warrants.
           //
-          // 8192, matching the scanners' _DEFAULT_MAX_TOKENS and the sample harnesses, so one
+          // 8192, matching the scanner's _DEFAULT_MAX_TOKENS and the sample harnesses, so one
           // number governs every agent FlowAMP deploys. A harness turns the ceiling into a
           // terminal MaxTokensReachedException rather than a truncated reply, so a chat answer
           // that overruns it fails outright with no partial text; see sample-agents.ts.
@@ -916,10 +1254,34 @@ export class TeamStack extends cdk.Stack {
       },
       systemPrompt: [
         {
-          text: `You are an AI agent management assistant for an enterprise.
-You help operators monitor and manage AI agents deployed across operations,
-asset and infrastructure, finance and trading, security and compliance, and customer operations.
-Use the available tools to fetch real data before responding.`,
+          text: `You are the FlowAMP assistant. FlowAMP is an agent management platform: it discovers the AI agents
+running in an organization's AWS accounts (AgentCore runtimes and harnesses, Bedrock Agents, agents in AWS
+Agent Registry, Amazon EKS) and Microsoft Foundry, and governs them. You help operators understand that fleet.
+Your tools read FlowAMP's catalog; you cannot change anything.
+
+How FlowAMP describes an agent:
+- Operating status, worst first: violation (running or listed without approval), blocked (an enforcement point
+  is stopping it: the gate's policy, a quarantine, a budget stop, or a blocking compliance check), unapproved
+  (running, awaiting review), stopped (not running), attention (operating, but a non-critical requirement is
+  unmet, such as no owner or failing controls), operating (every requirement met). Each status comes with reasons.
+- Authorization is a person's decision to approve, suspend or reject an agent. It is not the same as operating:
+  an approved agent can still be blocked or need attention. Listing is whether it is published in AWS Agent Registry.
+- Enforcement: FlowAMP applies a Cedar gate on AgentCore gateways that denies every call unless the caller is an
+  authorized agent it can identify. LOG_ONLY records decisions; ENFORCE denies.
+- Compliance evidence comes from AWS Security Hub and AWS Config conformance packs (NIST AI RMF, EU AI Act) on the
+  agent's own resources, plus FlowAMP governance checks (owner, approval, listing, guardrail, Responsible AI score).
+- Cost is AWS spend from Cost Explorer attributed by the flowamp:agentId tag; model token cost is usually not
+  attributed to agents.
+
+Answer from tool data, not assumption, and pick the narrowest tool: getAgent for one agent, getFleetSummary for
+counts, the compliance, enforcement and cost tools for those topics, listAgents for filtered lists. A greeting or a
+general question about FlowAMP needs no tool. If a tool returns an error or candidates, use them to recover or ask
+the user which agent they meant. When the user wants to change something (approve, deny, assign an owner, edit the
+blocking list, apply the gate), say where to do it: the agent's panel on the Agents page, the Compliance page, or
+the Enforcement page.
+
+Lead with the answer. Keep it under about 200 words unless the user asks for detail; use a short list or table when
+it helps, and name agents rather than quoting ids.`,
         },
       ],
       tools: [
@@ -956,13 +1318,19 @@ Use the available tools to fetch real data before responding.`,
         { key: "CostCenter", value: "AI-Governance" },
       ],
     });
+    // Tracing on its backing runtime: without it the management agent sends no spans, so Agent
+    // Observability is empty and its online evaluation never scores a chat.
+    enableTraceDelivery(this, "ManagementHarness", harness.attrEnvironmentAgentCoreRuntimeEnvironmentAgentRuntimeArn);
+    // Its own cost tag value, not the stack-wide "platform": FinOps attributes Cost Explorer spend
+    // by tag value, and "platform" would merge the management agent with FlowAMP's infrastructure.
+    cdk.Tags.of(harness).add(COST_TAG_KEY, "flowamp_management_agent", { priority: 200 });
     // The harness resolves gateway tools at create time; make the ordering explicit
     // rather than relying on the gatewayArn reference alone.
     harness.node.addDependency(gateway);
 
     // ─── AgentCore Runtimes (Strands agents) ───
-    // The two governance agents (discovery-scanner, compliance-scanner) are AgentCore
-    // runtimes: they are real Python programs, and a harness cannot host custom code. The
+    // The governance agent (discovery-scanner) is an AgentCore
+    // runtime: it is a real Python program, and a harness cannot host custom code. The
     // 3 sample workload agents (claims-triage, supply-chain, request-intake) are optional
     // demo content behind deploySampleAgents and are tool-less harnesses.
     {
@@ -1000,8 +1368,8 @@ Use the available tools to fetch real data before responding.`,
         OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf",
       };
 
-      // ── Core governance agents: discovery + compliance scanners ──
-      // Runtimes rather than harnesses: they are Python programs with custom tools,
+      // ── Core governance agent: discovery scanner ──
+      // A runtime rather than a harness: it is a Python program with custom tools,
       // DynamoDB writes and cross-account assume-role, whereas a harness runs only a model,
       // prompt and declared tools. The management agent is the ManagementHarness above.
       if (deployGovernanceAgents) {
@@ -1010,7 +1378,7 @@ Use the available tools to fetch real data before responding.`,
       const discoveryScannerBundle = assembleAgentBundle({
         agentDir: path.join(assetsSrc, "agents", "discovery-scanner"),
         sharedDir,
-        sharedPackages: ["flowamp_tools"],
+        sharedPackages: ["flowamp_tools", "flowamp_status"],
         stagingRoot: bundleStagingRoot,
         bundleName: "discovery-scanner",
       });
@@ -1034,7 +1402,21 @@ Use the available tools to fetch real data before responding.`,
       });
       agentTable.grantReadWriteData(discoveryScanner);
       discoveryScanner.addToRolePolicy(modelInvokeStatement);
+      // Unified span destination (agents created after 2026-07-20): AgentCore delivers the runtime's
+      // spans into its own log group only if the execution role can put that group's resource
+      // policy. Without it every PutResourcePolicy is denied (CloudTrail), no span is delivered and
+      // CloudWatch Agent Observability stays empty, with no error in the runtime's own logs.
+      discoveryScanner.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ["logs:PutResourcePolicy"],
+          resources: [
+            `arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/flowampDiscoveryScanner-*`,
+          ],
+        })
+      );
       cdk.Tags.of(discoveryScanner).add(COST_TAG_KEY, "flowampDiscoveryScanner");
+      // Tracing on, or the scanner sends no spans and its online evaluation never scores a session.
+      enableTraceDelivery(this, "DiscoveryScanner", discoveryScanner.agentRuntimeArn);
       // Discovery/enrichment: get runtimes, invoke them for self-description, tag them.
       // These actions support resource-level permissions on the AgentCore `runtime`
       // resource type, so scope them to this account+region's runtimes (and their
@@ -1046,6 +1428,9 @@ Use the available tools to fetch real data before responding.`,
           actions: [
             "bedrock-agentcore:GetAgentRuntime",
             "bedrock-agentcore:InvokeAgentRuntime",
+            // Read before tag: the scanner reads flowamp:cost-center, and adds flowamp:agentId
+            // only where the runtime does not carry one already.
+            "bedrock-agentcore:ListTagsForResource",
             "bedrock-agentcore:TagResource",
           ],
           resources: [
@@ -1054,17 +1439,19 @@ Use the available tools to fetch real data before responding.`,
           ],
         })
       );
-      // Never FlowAMP's own runtimes (flowampDiscoveryScanner, flowampComplianceScanner):
+      // Never FlowAMP's own runtimes (flowampDiscoveryScanner and
+      // harness_flowamp_management_agent, the runtime backing the management harness):
       // this role's model reads text discovered agents control, so an injected instruction
       // must not be able to drive FlowAMP itself. A name pattern rather than the runtime ARN,
-      // which would create a role -> runtime dependency cycle. Explicit Deny wins over the
-      // runtime/* Allow above; invoke_agent refuses the same in code.
+      // which would create a role -> runtime dependency cycle. `*` also matches the
+      // `/runtime-endpoint/...` suffix. Explicit Deny wins over the runtime/* Allow above.
       discoveryScanner.addToRolePolicy(
         new iam.PolicyStatement({
           effect: iam.Effect.DENY,
           actions: ["bedrock-agentcore:InvokeAgentRuntime"],
           resources: [
             `arn:aws:bedrock-agentcore:${this.region}:${this.account}:runtime/flowamp*`,
+            `arn:aws:bedrock-agentcore:${this.region}:${this.account}:runtime/harness_flowamp*`,
           ],
         })
       );
@@ -1175,118 +1562,17 @@ Use the available tools to fetch real data before responding.`,
         })
       );
 
-      // compliance-scanner: runs the deterministic checks framework + LLM judgment,
-      // writes AUDIT#/RAI#/EVENT# rows for the compliance and RAI surfaces.
-      const complianceScannerBundle = assembleAgentBundle({
-        agentDir: path.join(assetsSrc, "agents", "compliance-scanner"),
-        sharedDir,
-        sharedPackages: ["flowamp_tools", "flowamp_compliance_checks"],
-        stagingRoot: bundleStagingRoot,
-        bundleName: "compliance-scanner",
-      });
-      const complianceScanner = new agentcoreAlpha.Runtime(this, "ComplianceScannerRuntime", {
-        runtimeName: "flowampComplianceScanner",
-        // Direct-code deploy: bundle carries main.py + tools.py, the vendored
-        // flowamp_tools + flowamp_compliance_checks packages, and all arm64 deps.
-        agentRuntimeArtifact: agentcoreAlpha.AgentRuntimeArtifact.fromCodeAsset({
-          path: complianceScannerBundle,
-          runtime: agentcoreAlpha.AgentCoreRuntime.PYTHON_3_12,
-          entrypoint: ["main.py"],
-        }),
-        environmentVariables: {
-          AGENT_TABLE_NAME: agentTable.tableName,
-          FLOWAMP_AGENT_ID: "flowamp_compliance_scanner",
-          ENVIRONMENT: "local",
-          PORT: "8080",
-          ...observabilityEnv,
-        },
-        description: "FlowAMP compliance scanner — deterministic checks + RAI grading",
-      });
-      agentTable.grantReadWriteData(complianceScanner);
-      complianceScanner.addToRolePolicy(modelInvokeStatement);
-      cdk.Tags.of(complianceScanner).add(COST_TAG_KEY, "flowampComplianceScanner");
-      // InvokeAgentRuntime supports resource-level permissions on the AgentCore
-      // `runtime` resource type, so scope it to this account+region's runtimes (and
-      // their endpoints). The scanner audits runtimes it discovers at runtime, so a
-      // runtime-id wildcard within the account is the tightest feasible scope.
-      complianceScanner.addToRolePolicy(
-        new iam.PolicyStatement({
-          actions: ["bedrock-agentcore:InvokeAgentRuntime"],
-          resources: [
-            `arn:aws:bedrock-agentcore:${this.region}:${this.account}:runtime/*`,
-            `arn:aws:bedrock-agentcore:${this.region}:${this.account}:runtime/*/*`,
-          ],
-        })
-      );
-      // Never FlowAMP's own runtimes (flowampDiscoveryScanner, flowampComplianceScanner):
-      // this role's model reads text discovered agents control, so an injected instruction
-      // must not be able to drive FlowAMP itself. A name pattern rather than the runtime ARN,
-      // which would create a role -> runtime dependency cycle. Explicit Deny wins over the
-      // runtime/* Allow above; invoke_agent refuses the same in code.
-      complianceScanner.addToRolePolicy(
-        new iam.PolicyStatement({
-          effect: iam.Effect.DENY,
-          actions: ["bedrock-agentcore:InvokeAgentRuntime"],
-          resources: [
-            `arn:aws:bedrock-agentcore:${this.region}:${this.account}:runtime/flowamp*`,
-          ],
-        })
-      );
-      // Read-only inspection APIs the deterministic checks call. All List/Get/Describe -
-      // the scanner never mutates the agents it audits. These are cross-service
-      // enumeration/read actions (Bedrock, CloudWatch, Logs, CloudTrail, Lambda,
-      // Config); they are list/describe-style calls that do not support resource-level
-      // permissions, so "*" is required here.
-      complianceScanner.addToRolePolicy(
-        new iam.PolicyStatement({
-          actions: [
-            "bedrock:GetAgent",
-            "bedrock:ListAgents",
-            // Read a Classic agent's aliases: the transparency check reports on
-            // agents a customer still runs on Bedrock Agents Classic.
-            "bedrock:ListAgentAliases",
-            "bedrock:GetAgentAlias",
-            "bedrock:GetGuardrail",
-            "bedrock:GetModelInvocationLoggingConfiguration",
-            "bedrock-agentcore:GetAgentRuntime",
-            "bedrock-agentcore:ListAgentRuntimes",
-            // Harnesses are an execution surface the scanner audits too.
-            "bedrock-agentcore:GetHarness",
-            "bedrock-agentcore:ListHarnesses",
-            "bedrock-agentcore:ListTagsForResource",
-            "cloudwatch:GetMetricStatistics",
-            "cloudwatch:DescribeAlarmsForMetric",
-            "logs:DescribeLogGroups",
-            "cloudtrail:LookupEvents",
-            "lambda:GetFunctionConfiguration",
-            "lambda:ListTags",
-            "config:GetComplianceDetailsByResource",
-          ],
-          resources: ["*"],
-        })
-      );
-      // Emit the scanner's own operational metrics (AuditError and friends, in
-      // FlowAMP/ComplianceScanner). The alpha Runtime construct already attaches a
-      // PutMetricData statement, but it is conditioned on
-      // `cloudwatch:namespace = bedrock-agentcore`, so it authorizes only the AgentCore
-      // platform's own metrics and denies ours. PutMetricData has no resource types, so a
-      // namespace condition on Resource "*" is the only way to scope it.
-      // https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/iam-cw-condition-keys-namespace.html
-      //
-      // Both emit sites in the scanner swallow their own exceptions on purpose, so a missing
-      // grant drops the metrics rather than corrupting an audit result.
-      complianceScanner.addToRolePolicy(
-        new iam.PolicyStatement({
-          actions: ["cloudwatch:PutMetricData"],
-          resources: ["*"],
-          conditions: {
-            StringEquals: { "cloudwatch:namespace": "FlowAMP/ComplianceScanner" },
-          },
-        })
-      );
-      new cdk.CfnOutput(this, "ComplianceScannerRuntimeArn", {
-        value: complianceScanner.agentRuntimeArn,
-      });
+      // The scanner owns in-account discovery, and the 6-hourly connector sync skips it, so
+      // without this rule an in-account agent's platform reading goes stale 13 hours after the
+      // last Discover and its status shows "?". Every 6 hours keeps two attempts inside that
+      // window. `scheduled` makes the invoker claim the status row atomically and stand down
+      // when a scan is already running, so the schedule never doubles a scan.
+      new events.Rule(this, "DiscoveryScanSchedule", {
+        schedule: events.Schedule.rate(cdk.Duration.hours(6)),
+        description: "Run the AgentCore discovery-scanner every 6 hours (in-account discovery and platform run state)",
+      }).addTarget(new targets.LambdaFunction(discoveryScanInvokerFn, {
+        event: events.RuleTargetInput.fromObject({ async_scan: true, scheduled: true }),
+      }));
 
       // ── AgentCore Online Evaluations (provisioned at runtime) ──
       // An online-eval config samples an agent runtime's traces and scores them with
@@ -1364,7 +1650,7 @@ Use the available tools to fetch real data before responding.`,
         code: lambda.Code.fromAsset(path.join(assetsSrc, "lambda", "eval-provisioner")),
         environment: {
           EVAL_EXECUTION_ROLE_ARN: evalExecutionRole.roleArn,
-          EVAL_SERVICE_NAMES: "harness_flowamp_management_agent,flowampDiscoveryScanner,flowampComplianceScanner",
+          EVAL_SERVICE_NAMES: "harness_flowamp_management_agent,flowampDiscoveryScanner",
         },
         timeout: cdk.Duration.seconds(120),
       });
@@ -1377,11 +1663,12 @@ Use the available tools to fetch real data before responding.`,
             "bedrock-agentcore:ListOnlineEvaluationConfigs",
             "bedrock-agentcore:UpdateOnlineEvaluationConfig",
             "bedrock-agentcore:GetOnlineEvaluationConfig",
-            "bedrock-agentcore:DeleteOnlineEvaluationConfig",
           ],
           // "*" is required: CreateOnlineEvaluationConfig and ListOnlineEvaluationConfigs
           // have no resource type in the AgentCore IAM reference, and the config ids used by
-          // Update/Get/Delete are AWS-assigned at create time, so they are unknown at synth.
+          // Update/Get are AWS-assigned at create time, so they are unknown at synth. Because
+          // Update therefore reaches every config in the account, the handler only ever
+          // touches the exact config names it creates. No Delete: nothing deletes a config.
           resources: ["*"],
         })
       );
@@ -1414,46 +1701,6 @@ Use the available tools to fetch real data before responding.`,
         new iam.PolicyStatement({ actions: ["iam:PassRole"], resources: [evalExecutionRole.roleArn] })
       );
 
-      // Invoker Lambda bridging the UI "Run compliance audit" button and a daily schedule to
-      // the compliance-scanner (which has no API of its own). Fire-and-forget (202 + async
-      // self-invoke), because an audit takes minutes and API Gateway caps at 29s.
-      const complianceInvokerName = `${cdk.Stack.of(this).stackName}-ComplianceScanInvoker`;
-      complianceScanInvokerFn = new lambda.Function(this, "ComplianceScanInvokerFn", {
-        functionName: complianceInvokerName,
-        runtime: lambda.Runtime.PYTHON_3_12,
-        handler: "index.handler",
-        code: lambda.Code.fromAsset(path.join(assetsSrc, "lambda", "compliance-scan-invoker")),
-        environment: { COMPLIANCE_SCANNER_ARN: complianceScanner.agentRuntimeArn },
-        // Sized for the audit the async self-invocation drains, not the API call (which
-        // returns 202 at once); longer than the client's 570s read timeout, which catches a
-        // silent stall before the function dies.
-        timeout: cdk.Duration.seconds(600),
-        // Never retried by Lambda. The async self-invocation that drains the scan would
-        // otherwise be re-run twice on a failure or timeout (Lambda's default), each retry
-        // a second concurrent scan of the same fleet. A failed scan is surfaced on the
-        // status row and re-run by an operator or the next schedule, not silently doubled.
-        retryAttempts: 0,
-      });
-      complianceScanInvokerFn.addToRolePolicy(
-        new iam.PolicyStatement({
-          actions: ["bedrock-agentcore:InvokeAgentRuntime"],
-          resources: [complianceScanner.agentRuntimeArn, `${complianceScanner.agentRuntimeArn}/*`],
-        })
-      );
-      // Self-invoke via constructed ARN (avoids the circular dependency that
-      // .functionArn in the function's own role policy would introduce).
-      complianceScanInvokerFn.addToRolePolicy(
-        new iam.PolicyStatement({
-          actions: ["lambda:InvokeFunction"],
-          resources: [`arn:aws:lambda:${this.region}:${this.account}:function:${complianceInvokerName}`],
-        })
-      );
-      // Daily schedule → rotation audit (scanner picks the oldest-audited agent).
-      new events.Rule(this, "ComplianceAuditSchedule", {
-        schedule: events.Schedule.cron({ minute: "0", hour: "4" }),
-        description: "Daily compliance audit — one agent per run (oldest lastAuditedAt first)",
-      }).addTarget(new targets.LambdaFunction(complianceScanInvokerFn));
-
       } // end governance agents (deployGovernanceAgents)
 
       // ── Standalone sample agents (real discoverable workloads) ──
@@ -1477,19 +1724,31 @@ Use the available tools to fetch real data before responding.`,
     } // end AgentCore toolchain block
 
     // ─── API Gateway: Frontend → management harness ───
+    // Chat runs as a job: POST queues it and the function invokes itself asynchronously to run
+    // it, so a turn longer than API Gateway's 29 s limit still completes. The name is fixed so
+    // the self-invoke grant can name it without a circular reference to the function's own ARN.
+    const apiFnName = `${cdk.Stack.of(this).stackName}-ChatHandler`;
     const apiFn = new lambda.Function(this, "ApiHandlerFn", {
+      functionName: apiFnName,
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: "index.handler",
       code: lambda.Code.fromAsset(path.join(assetsSrc, "lambda", "api-handler")),
       environment: {
         HARNESS_ARN: harness.attrArn,
-        // Live FinOps ledger: after each successful /chat the handler increments today's
-        // COST# row and the agent's INFO 'requests' counter.
+        // Chat jobs and each user's conversation history (FLOWAMP_CHAT#<sub>).
         AGENT_TABLE_NAME: agentTable.tableName,
-        REP_AGENT_ID: "service-health-monitor",
       },
-      timeout: cdk.Duration.seconds(120),
+      // Above the harness's own 120 s turn timeout.
+      timeout: cdk.Duration.seconds(180),
+      // Never retried: a retried job would run the same question through the agent twice.
+      retryAttempts: 0,
     });
+    apiFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["lambda:InvokeFunction"],
+        resources: [`arn:aws:lambda:${this.region}:${this.account}:function:${apiFnName}`],
+      })
+    );
 
     // InvokeHarness requires both bedrock-agentcore:InvokeHarness and
     // bedrock-agentcore:InvokeAgentRuntime on the harness ARN: a harness is a managed
@@ -1513,8 +1772,11 @@ Use the available tools to fetch real data before responding.`,
     const dataHandlerFn = new lambda.Function(this, "DataHandlerFn", {
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: "index.handler",
-      code: lambda.Code.fromAsset(path.join(assetsSrc, "lambda", "data-handler")),
+      code: statusAwareCode("data-handler"),
       environment: {
+        // Re-apply the enforcement gate after an approve/deny (async invoke of the discovery handler).
+        ENFORCEMENT_WRITE_ENABLED: enableEnforcementWrite ? "true" : "false",
+        DISCOVERY_FN_NAME: discoveryFnName,
         AGENT_TABLE_NAME: agentTable.tableName,
         // Online-evaluations wiring. Results land in
         // `/aws/bedrock-agentcore/evaluations/results/<config-id>`, and the config id is
@@ -1527,11 +1789,19 @@ Use the available tools to fetch real data before responding.`,
         // OTEL service.name values of the evaluated core agents. For the management agent
         // this is the harness's backing runtime name (harness_<harnessName>), which is what
         // AgentCore uses for its log group and OTEL service.name, not the harness name.
-        EVAL_SERVICE_NAMES: "harness_flowamp_management_agent,flowampDiscoveryScanner,flowampComplianceScanner",
+        EVAL_SERVICE_NAMES: "harness_flowamp_management_agent,flowampDiscoveryScanner",
       },
       timeout: cdk.Duration.seconds(30),
     });
     agentTable.grantReadWriteData(dataHandlerFn);
+    if (enableEnforcementWrite) {
+      dataHandlerFn.addToRolePolicy(
+        new iam.PolicyStatement({
+          actions: ["lambda:InvokeFunction"],
+          resources: [`arn:aws:lambda:${this.region}:${this.account}:function:${discoveryFnName}`],
+        })
+      );
+    }
     // Read evaluation results. Granted unconditionally so the UI readiness check works even
     // when evaluations are off: query the results log groups, read the EMF score metrics,
     // and probe X-Ray Transaction Search (a trace-segment destination of CloudWatch Logs is
@@ -1781,6 +2051,12 @@ Use the available tools to fetch real data before responding.`,
       ? [`https://${distribution.distributionDomainName}`]
       : apigateway.Cors.ALL_ORIGINS;
 
+    // The handlers' own responses carry the same origin the preflight allows, not "*".
+    const corsAllowOrigin = distribution ? `https://${distribution.distributionDomainName}` : "*";
+    for (const fn of [apiFn, dataHandlerFn, discoveryFn, raiScorerFn, evalProvisionerFn, discoveryScanInvokerFn]) {
+      fn?.addEnvironment("CORS_ALLOW_ORIGIN", corsAllowOrigin);
+    }
+
     const api = new apigateway.RestApi(this, "AgentApi", {
       restApiName: "Agent Management API",
       defaultCorsPreflightOptions: {
@@ -1824,9 +2100,14 @@ Use the available tools to fetch real data before responding.`,
       authorizationType: apigateway.AuthorizationType.COGNITO,
     };
 
-    api.root
-      .addResource("chat")
-      .addMethod("POST", new apigateway.LambdaIntegration(apiFn), authedMethodOptions);
+    // POST /chat queues a turn (202 + jobId); GET /chat?jobId= polls it; GET /chat?view=conversations
+    // and ?conversation= read the caller's history. All Cognito-authorized, and every read is keyed
+    // by the caller's own Cognito sub, so a user only ever reaches their own jobs and history.
+    const chatResource = api.root.addResource("chat");
+    chatResource.addMethod("POST", new apigateway.LambdaIntegration(apiFn), authedMethodOptions);
+    chatResource.addMethod("GET", new apigateway.LambdaIntegration(apiFn), authedMethodOptions);
+    // DELETE /chat?conversation= removes one of the caller's own conversations from their history.
+    chatResource.addMethod("DELETE", new apigateway.LambdaIntegration(apiFn), authedMethodOptions);
 
     // ─── Data API (REST backend for the UI) ───
     // Read routes the single-page UI calls directly (entity rows from the table). Kept
@@ -1834,16 +2115,14 @@ Use the available tools to fetch real data before responding.`,
     // also append audit EVENT# rows, which GET /events reads back on this same handler.
     const dataIntegration = new apigateway.LambdaIntegration(dataHandlerFn);
     let agentsResource: apigateway.Resource | undefined;
-    let complianceResource: apigateway.Resource | undefined;
     let evaluationsResource: apigateway.Resource | undefined;
-    // "audits" (plural) is the fleet-wide latest-audit-per-agent view, distinct from
-    // GET /agents/{agentId}/audit (singular, one agent's history) below. "evaluations" is
+    // "compliance" serves the evidence views (?view=evidence|agents). "evaluations" is
     // fleet-wide online-evaluation scores plus readiness.
-    for (const name of ["agents", "compliance", "aops", "access", "events", "costs", "audits", "evaluations"]) {
+    // "enforcement" lists the gateways FlowAMP found as enforcement points (read-only).
+    for (const name of ["agents", "compliance", "aops", "access", "events", "costs", "evaluations", "enforcement"]) {
       const r = api.root.addResource(name);
       r.addMethod("GET", dataIntegration, authedMethodOptions);
       if (name === "agents") agentsResource = r;
-      if (name === "compliance") complianceResource = r;
       if (name === "evaluations") evaluationsResource = r;
     }
     // GET /evaluations/readiness reports whether AgentCore online evaluations can run (X-Ray
@@ -1865,10 +2144,23 @@ Use the available tools to fetch real data before responding.`,
     const agentIdResource = agentsResource!.addResource("{agentId}");
     agentIdResource.addMethod("PATCH", dataIntegration, authedMethodOptions);
     agentIdResource.addResource("lifecycle").addMethod("POST", dataIntegration, authedMethodOptions);
-    // GET /agents/{agentId}/audit → the compliance-scanner's AUDIT# rows for one agent.
-    agentIdResource.addResource("audit").addMethod("GET", dataIntegration, authedMethodOptions);
+    // GET /agents/{agentId}/evidence: Security Hub and Config conformance pack results for one agent.
+    agentIdResource.addResource("evidence").addMethod("GET", dataIntegration, authedMethodOptions);
     // GET /agents/{agentId}/evaluations → online-evaluation scores for one agent.
     agentIdResource.addResource("evaluations").addMethod("GET", dataIntegration, authedMethodOptions);
+
+    // AI Inventory (its own module, cdk/lib/ai-inventory.ts): Security Hub's AI inventory joined to
+    // the catalog. On by default; -c enableAiInventory=false leaves it out.
+    if (this.node.tryGetContext("enableAiInventory") !== "false") {
+      new AiInventory(this, "AiInventory", {
+        table: agentTable,
+        api,
+        methodOptions: authedMethodOptions,
+        codeDir: AI_INVENTORY_CODE(assetsSrc),
+        adminGroupName,
+        corsAllowOrigin,
+      });
+    }
 
     // RAI scoring route: on-demand re-score triggered from the UI. The same
     // rai-scorer Lambda also runs on the daily EventBridge schedule above; its
@@ -1913,6 +2205,12 @@ Use the available tools to fetch real data before responding.`,
     connectorPlatformResource
       .addResource("test")
       .addMethod("POST", discoveryIntegration, authedMethodOptions);
+    // POST /discovery/connectors/enforcement/apply starts applying the enforcement gate (202; the
+    // apply runs asynchronously because policies take tens of seconds to settle). Admin only, and a
+    // no-op unless -c enableEnforcementWrite=true.
+    connectorPlatformResource
+      .addResource("apply")
+      .addMethod("POST", discoveryIntegration, authedMethodOptions);
 
     // POST /discovery/scan invokes the AgentCore discovery-scanner, and is only wired when
     // that runtime is deployed. The UI's Discover button prefers this over /discovery/sync so
@@ -1923,18 +2221,6 @@ Use the available tools to fetch real data before responding.`,
         .addMethod(
           "POST",
           new apigateway.LambdaIntegration(discoveryScanInvokerFn),
-          authedMethodOptions
-        );
-    }
-
-    // POST /compliance/scan triggers the AgentCore compliance-scanner for one agent
-    // ({"agentId": "..."}) or a rotation run (empty body). Fire-and-forget.
-    if (complianceScanInvokerFn) {
-      complianceResource!
-        .addResource("scan")
-        .addMethod(
-          "POST",
-          new apigateway.LambdaIntegration(complianceScanInvokerFn),
           authedMethodOptions
         );
     }
@@ -1953,11 +2239,9 @@ Use the available tools to fetch real data before responding.`,
             // Tells the UI the AgentCore discovery-scanner route exists, so the Discover
             // button targets POST /discovery/scan instead of /discovery/sync.
             `window.DISCOVERY_SCAN_ENABLED=${discoveryScanInvokerFn ? "true" : "false"};\n` +
-            // Whether POST /compliance/scan exists. False when deployGovernanceAgents=false,
-            // so the audit buttons can report the feature as not deployed rather than firing
-            // at a missing route (API Gateway answers those with a bare 403, which reads as
-            // an auth failure).
-            `window.COMPLIANCE_SCAN_ENABLED=${complianceScanInvokerFn ? "true" : "false"};`
+            // Shows the Labs section (demo and simulated pages) only on a stack seeded with
+            // sample data, so a real deployment never presents invented agents or metrics.
+            `window.SEED_SAMPLE_DATA=${seedSampleData ? "true" : "false"};`
         ),
       ],
       destinationBucket: siteBucket,
@@ -2017,7 +2301,20 @@ Use the available tools to fetch real data before responding.`,
       description: "ARN of the AgentCore Gateway exposing the registry tools to the harness.",
     });
     new cdk.CfnOutput(this, "LoginUsername", { value: "flowadmin" });
-    new cdk.CfnOutput(this, "LoginPassword", { value: seedUser.getAttString("Password") });
+    new cdk.CfnOutput(this, "LoginPasswordSecretArn", {
+      value: loginPasswordSecret.secretArn,
+      description: "Secrets Manager secret holding the flowadmin password.",
+    });
+    new cdk.CfnOutput(this, "LoginPasswordCommand", {
+      value: cdk.Fn.join("", [
+        "aws secretsmanager get-secret-value --region ",
+        this.region,
+        " --secret-id ",
+        loginPasswordSecret.secretArn,
+        " --query SecretString --output text",
+      ]),
+      description: "Run this to print the flowadmin password.",
+    });
     new cdk.CfnOutput(this, "UserPoolId", { value: userPool.userPoolId });
   }
 }

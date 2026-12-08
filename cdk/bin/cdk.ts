@@ -4,7 +4,8 @@
 import "source-map-support/register";
 import * as cdk from "aws-cdk-lib";
 import { AwsSolutionsChecks, NagSuppressions } from "cdk-nag";
-import { TeamStack } from "../lib";
+import { TeamStack } from "../lib/team-stack";
+import { SampleAgentsStack } from "../lib/sample-agents";
 
 const app = new cdk.App();
 
@@ -14,14 +15,17 @@ const app = new cdk.App();
 // The construct id is also the CloudFormation stack name. Renaming it does not rename an
 // existing deployment: CDK treats the new id as a different stack and creates it alongside
 // the old one, and several resources carry fixed account-unique names that do not move with
-// the stack name (the AgentCore gateway, the management harness, the two scanner runtimes),
+// the stack name (the AgentCore gateway, the management harness, the scanner runtime),
 // so the parallel deploy fails on those collisions. Delete the previous stack before renaming.
-const teamStack = new TeamStack(app, "FLOWAMP", {
-  env: {
-    account: process.env.CDK_DEFAULT_ACCOUNT,
-    region: process.env.CDK_DEFAULT_REGION,
-  },
-});
+const env = { account: process.env.CDK_DEFAULT_ACCOUNT, region: process.env.CDK_DEFAULT_REGION };
+
+// `-c samplesOnly=true` deploys only the 3 sample agents and no FlowAMP platform, for example into
+// a member account so a FlowAMP running elsewhere has real cross-account agents to discover:
+//   npx cdk deploy -c samplesOnly=true SampleAgentsStack
+const samplesOnly = app.node.tryGetContext("samplesOnly") === "true";
+const teamStack = samplesOnly
+  ? new SampleAgentsStack(app, "SampleAgentsStack", { env })
+  : new TeamStack(app, "FLOWAMP", { env });
 
 // Security scanning (cdk-nag AwsSolutions ruleset): enable with `-c cdkNag=true`. Off by
 // default so it never affects normal deploys. Findings that are accepted risks for a sample
@@ -36,7 +40,7 @@ if (app.node.tryGetContext("cdkNag") === "true") {
       reason:
         "Sample uses the AWS-managed AWSLambdaBasicExecutionRole for baseline Lambda " +
         "logging. Acceptable for a demonstration control plane; production adopters " +
-        "should replace it with a scoped customer-managed policy (see README 'Production hardening').",
+        "should replace it with a scoped customer-managed policy (see docs/production-hardening.md).",
     },
     {
       id: "AwsSolutions-IAM5",
@@ -72,7 +76,15 @@ if (app.node.tryGetContext("cdkNag") === "true") {
     },
     {
       id: "AwsSolutions-COG2",
-      reason: "MFA is not enforced on the single seeded demo user. Adopters should require MFA in production (README 'Production hardening').",
+      reason: "MFA is not enforced on the single seeded demo user. Adopters should require MFA in production (docs/production-hardening.md).",
+    },
+    {
+      id: "AwsSolutions-SMG4",
+      reason:
+        "The seeded demo user's password secret has no rotation schedule: rotating the " +
+        "secret alone would not change the Cognito password, which the seed custom resource " +
+        "sets only on deploy. Production adopters should replace the seeded user with " +
+        "federated sign-in (docs/production-hardening.md).",
     },
     {
       id: "AwsSolutions-COG8",

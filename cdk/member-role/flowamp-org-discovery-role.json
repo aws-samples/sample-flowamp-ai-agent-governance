@@ -1,0 +1,141 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "FlowAMP cross-account discovery role for one member account. Read-only: lists Amazon Bedrock Agents and Amazon Bedrock AgentCore harnesses and runtimes, and reads each harness's and runtime's execution role and each gateway's authorizer and policy engine, lists policy engines, and reads EKS Pod Identity associations (enforcement coverage), and reads this account's Cost Explorer spend and each agent's cost-allocation tag (per-agent spend), nothing else. Deploy it to every member account with a service-managed StackSet. A service-managed StackSet does not deploy to the management account; create a stack from this template there separately if its agents should be discovered.",
+  "Parameters": {
+    "TrustedRoleArn": {
+      "Type": "String",
+      "AllowedPattern": "^arn:aws[a-z-]*:iam::[0-9]{12}:role/.+$",
+      "Description": "The FlowAMP stack's OrgDiscoveryCallerRoleArn output: the discovery Lambda's execution role. Only that role can assume this one."
+    },
+    "RoleName": {
+      "Type": "String",
+      "Default": "FlowAMPOrgDiscoveryRole",
+      "Description": "Must match the FlowAMP stack's orgDiscoveryRoleName context value."
+    }
+  },
+  "Resources": {
+    "DiscoveryRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": {
+          "Ref": "RoleName"
+        },
+        "Description": "FlowAMP read-only agent discovery (cross-account).",
+        "MaxSessionDuration": 3600,
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "FlowAmpDiscoveryLambdaOnly",
+              "Effect": "Allow",
+              "Principal": {
+                "AWS": {
+                  "Fn::Sub": [
+                    "arn:${AWS::Partition}:iam::${TrustedAccount}:root",
+                    {
+                      "TrustedAccount": {
+                        "Fn::Select": [
+                          4,
+                          {
+                            "Fn::Split": [
+                              ":",
+                              {
+                                "Ref": "TrustedRoleArn"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "ArnEquals": {
+                  "aws:PrincipalArn": {
+                    "Ref": "TrustedRoleArn"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "flowamp-agent-discovery-read",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Sid": "ListAgentsOnly",
+                  "Effect": "Allow",
+                  "Action": [
+                    "bedrock:ListAgents",
+                    "bedrock-agentcore:ListHarnesses",
+                    "bedrock-agentcore:ListAgentRuntimes"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Sid": "EnforcementCoverageRead",
+                  "Effect": "Allow",
+                  "Action": [
+                    "bedrock-agentcore:GetHarness",
+                    "bedrock-agentcore:GetAgentRuntime",
+                    "bedrock-agentcore:ListGateways",
+                    "bedrock-agentcore:GetGateway",
+                    "bedrock-agentcore:ListPolicyEngines",
+                    "eks:ListPodIdentityAssociations",
+                    "eks:DescribePodIdentityAssociation"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Sid": "AgentCostRead",
+                  "Effect": "Allow",
+                  "Action": [
+                    "ce:GetCostAndUsage",
+                    "bedrock-agentcore:ListTagsForResource"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Sid": "ComplianceStandardsRead",
+                  "Effect": "Allow",
+                  "Action": [
+                    "securityhub:GetEnabledStandards"
+                  ],
+                  "Resource": "*"
+                },
+                {
+                  "Sid": "EvaluationsRead",
+                  "Effect": "Allow",
+                  "Action": [
+                    "bedrock-agentcore:ListOnlineEvaluationConfigs",
+                    "bedrock-agentcore:GetOnlineEvaluationConfig",
+                    "bedrock-agentcore:ListBatchEvaluations",
+                    "bedrock-agentcore:GetBatchEvaluation",
+                    "cloudwatch:ListMetrics",
+                    "cloudwatch:GetMetricData"
+                  ],
+                  "Resource": "*"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "Outputs": {
+    "DiscoveryRoleArn": {
+      "Value": {
+        "Fn::GetAtt": [
+          "DiscoveryRole",
+          "Arn"
+        ]
+      }
+    }
+  }
+}

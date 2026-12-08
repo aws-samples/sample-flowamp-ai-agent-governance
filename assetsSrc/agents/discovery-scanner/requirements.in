@@ -1,0 +1,16 @@
+# Direct dependencies of the discovery-scanner. Edit this file, then regenerate the lock:
+#   uv pip compile requirements.in --python-platform aarch64-manylinux2014 --python-version 3.12 \
+#     --generate-hashes --only-binary=:all: -o requirements.txt
+# cdk/lib/agent-bundle.ts installs requirements.txt (the lock), never this file.
+#
+# bedrock-agentcore: main.py imports BedrockAgentCoreApp.
+# strands-agents 1.x: native OTEL instrumentation, needed by AgentCore Evaluations.
+strands-agents
+strands-agents-tools
+bedrock-agentcore
+# boto3 >= 1.40 carries the bedrock-agentcore-control service model the scanner enumerates with.
+boto3>=1.40.0
+# ADOT SDK: emits OpenTelemetry spans to aws/spans (Transaction Search) for Observability and Evaluations.
+aws-opentelemetry-distro>=0.10.1
+# Translates Strands' OTEL spans into the GenAI semantic conventions AgentCore Evaluations reads.
+openinference-instrumentation-strands-agents

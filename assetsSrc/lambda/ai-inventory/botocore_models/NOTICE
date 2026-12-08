@@ -1,0 +1,9 @@
+The securityhub service model in this directory is copied unmodified from botocore 1.44.19
+(https://github.com/boto/botocore), Copyright Amazon.com, Inc. or its affiliates, licensed under the
+Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+
+Why it is here: the AWS Lambda python3.12 runtime's botocore predates ResourceSubCategory,
+DiscoveryType and ResourceInfo (AIDetails) on GetResourcesV2, and botocore drops response fields its
+model does not know, so every AI resource arrived with no kind and no self-hosted marker. The
+function sets AWS_DATA_PATH to this directory so the runtime's own botocore loads this model, with
+no SDK vendored. Delete it and AWS_DATA_PATH once the runtime's botocore includes these fields.

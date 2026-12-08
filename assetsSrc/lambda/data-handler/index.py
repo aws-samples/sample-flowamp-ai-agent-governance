@@ -29,6 +29,10 @@ import boto3
 from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import ClientError
 
+# The UI's origin (the CloudFront distribution), as the API's CORS preflight allows; '*' only on
+# an API-only deployment without the UI, where the preflight allows any origin too.
+CORS_ALLOW_ORIGIN = os.environ.get('CORS_ALLOW_ORIGIN', '*')
+
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
@@ -82,7 +86,7 @@ def _with_locks(existing_item, fields):
 
 CORS_HEADERS = {
     'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Origin': CORS_ALLOW_ORIGIN,
     'Access-Control-Allow-Headers': 'Content-Type,Authorization',
     'Access-Control-Allow-Methods': 'GET,POST,PATCH,OPTIONS',
 }
@@ -106,9 +110,9 @@ _AGENT_FIELDS = {
     'errors', 'avgResponseMs', 'utilization', 'score', 'fairness', 'transparency',
     'accountability', 'ethics', 'costCenter', 'businessUnit', 'tags',
     # Enrichment produced by the AgentCore discovery-scanner (LLM classification).
-    # lastAuditedAt comes from the compliance-scanner, lastDiscoveredAt from discovery.
+    # lastDiscoveredAt comes from discovery.
     'displayName', 'riskTier', 'capabilities', 'suggestedOwner', 'lifecycleStatus',
-    'aiInferred', 'humanVerifiedFields', 'lastDiscoveredAt', 'lastAuditedAt', 'runtimeId',
+    'aiInferred', 'humanVerifiedFields', 'lastDiscoveredAt', 'runtimeId',
     'platformId',
     # Written by the rai-scorer when an agent's platform carries no RAI signals it can read (a
     # third-party connector, or another AWS account) and the score fields are left as-is instead
@@ -124,12 +128,25 @@ _AGENT_FIELDS = {
     # pending-review. `platformStatusAt` is needed because discovery samples on a 6-hour schedule
     # and the UI greys out a reading too old to act on.
     'platformStatus', 'platformStatusRaw', 'platformStatusAt',
+    # Platform identifiers for joining AWS Agent Registry records, whose provenance sourceId is
+    # the source resource's ARN. `platformArn` is that ARN for every AWS surface (runtime, harness,
+    # Classic); `backingRuntimeArn` is a harness's `harness_<name>` runtime, which is what the
+    # registry detects a harness as; `platformResourceId` is the non-AWS equivalent (Foundry).
+    'platformArn', 'backingRuntimeArn', 'platformResourceId',
+    # A discovered row that took over a manual registration (flowamp_status.adopt): which record,
+    # and when the human first registered the agent.
+    'adoptedFrom', 'registeredAt',
+    # Whether FlowAMP's approve/deny can be enforced at AgentCore Gateway, on what identity
+    # (written by the discovery handler's enforcement coverage pass).
+    'enforcementCoverage',
+    # Security Hub / Config conformance pack results for the agent (compliance evidence pass).
+    'complianceSummary',
+    # The derived operating status (flowamp_status), stored by whichever writer last changed one of
+    # its inputs. Readers only read it; the rules live in one place.
+    'operatingStatus', 'operatingReasons', 'operatingUncertain', 'operatingStatusAt',
+    'listingStatus',
 }
 _COMPLIANCE_FIELDS = {'agentId', 'name', 'complianceScore', 'status', 'lastAudit', 'controls'}
-# Per-agent compliance audit rows (sk='AUDIT#<ts>') written by the compliance-scanner. 'report' is
-# the nested audit body (byFramework, compositeGrade, compositeScore, narrative, recommendations,
-# escalatedWorkItems); 'sk' carries the ISO timestamp.
-_AUDIT_FIELDS = {'agentId', 'sk', 'rowType', 'createdAt', 'report'}
 _AOP_FIELDS = {'agentId', 'aopId', 'name', 'status', 'agents', 'executions',
                'successRate', 'owner', 'entry'}
 _ACCESS_FIELDS = {'agentId', 'userName', 'role', 'accessLevel', 'operations',
@@ -161,10 +178,9 @@ def _scan_all(tbl, **kwargs) -> list:
     """Every item a Scan matches, across ALL pages.
 
     A Scan returns at most 1 MB per call, and AgentTable is single-table: INFO rows share it
-    with EVENT#, AUDIT#, REVIEW#, COST# and COMPLIANCE# rows, so it passes 1 MB within weeks.
+    with EVENT#, EVIDENCE, REVIEW#, COST# and LISTING# rows, so it passes 1 MB within weeks.
     A single-page Scan then silently returned a subset, so agents went missing from lists,
-    scoring and inactivation with no error anywhere. tests/test_pagination.py keeps every
-    Scan in this module routed through here.
+    scoring and inactivation with no error anywhere. Every Scan in this module goes through here.
     """
     items, start_key = [], None
     while True:
@@ -183,54 +199,23 @@ def scan_info():
     return _scan_all(table, FilterExpression=Attr('sk').eq('INFO'))
 
 
-def get_agents(platform=None):
+def get_agents(platform=None, operating_status=None):
+    """Agents, optionally narrowed by platform and by stored operating status.
+
+    `operating_status` is a comma-separated list (e.g. 'violation,blocked'), so the Overview and the
+    Agents filters can ask for one state or a group without fetching the whole fleet.
+    """
     items = [i for i in scan_info() if not i['agentId'].startswith(PREFIXES)]
     if platform:
         items = [i for i in items if i.get('platform', 'native') == platform]
+    if operating_status:
+        wanted = {s.strip() for s in str(operating_status).split(',') if s.strip()}
+        items = [i for i in items if i.get('operatingStatus') in wanted]
     return items
 
 
 def get_by_prefix(prefix):
     return [i for i in scan_info() if i['agentId'].startswith(prefix)]
-
-
-def get_agent_audits(agent_id, limit=10):
-    """Return the compliance-scanner's AUDIT#<ts> rows for one agent, newest-first.
-
-    A single-partition Query on the composite key avoids a scan, and ScanIndexForward=False sorts
-    AUDIT#<ISO-ts> newest-first.
-    """
-    if not agent_id:
-        return []
-    try:
-        limit = max(1, min(int(limit), 50))
-    except (TypeError, ValueError):
-        limit = 10
-    resp = table.query(
-        KeyConditionExpression=Key('agentId').eq(agent_id) & Key('sk').begins_with('AUDIT#'),
-        ScanIndexForward=False,
-        Limit=limit,
-    )
-    return resp.get('Items', [])
-
-
-def get_all_latest_audits():
-    """Latest compliance AUDIT# row per agent, for the fleet Compliance view.
-
-    One scan for AUDIT# rows (begins_with keeps it off INFO/COST/EVENT rows), reduced to the newest
-    row per agentId; sk = 'AUDIT#<ISO-ts>' sorts lexically, so a string compare picks the most
-    recent. A scan rather than a GSI fan-out because the corpus is one row per agent per daily run.
-    """
-    items = _scan_all(table, FilterExpression=Attr('sk').begins_with('AUDIT#'))
-    latest = {}
-    for it in items:
-        aid = it.get('agentId')
-        if not aid:
-            continue
-        cur = latest.get(aid)
-        if cur is None or it.get('sk', '') > cur.get('sk', ''):
-            latest[aid] = it
-    return list(latest.values())
 
 
 def get_costs(days=30):
@@ -375,6 +360,7 @@ def check_eval_readiness():
     except Exception:
         out['resultsLogGroupPresent'] = False
 
+    rt = []
     try:
         rt = logs.describe_log_groups(
             logGroupNamePrefix=_RUNTIME_LOG_GROUP_PREFIX).get('logGroups', [])
@@ -384,17 +370,32 @@ def check_eval_readiness():
 
     # aws/spans holds the OTEL spans the evaluator scores. Probe for recent events rather than
     # storedBytes, which lags by hours and can read 0 while spans are actively landing.
+    # Spans land in one of two places. Agents created since July 2026 use the unified span
+    # destination: a `spans` stream in the agent's own runtime log group. Older agents (and any that
+    # opt out) use the shared aws/spans group. Checking only aws/spans reported "no spans" for every
+    # current agent while its evaluation config, which reads the agent's own group, had data.
+    start_ms = int((datetime.now(timezone.utc) - timedelta(hours=6)).timestamp() * 1000)
     try:
         groups = logs.describe_log_groups(logGroupNamePrefix='aws/spans').get('logGroups', [])
         if any(g.get('logGroupName') == 'aws/spans' for g in groups):
-            start_ms = int((datetime.now(timezone.utc) - timedelta(hours=6)).timestamp() * 1000)
             evs = logs.filter_log_events(
                 logGroupName='aws/spans', startTime=start_ms, limit=1).get('events', [])
             out['spansPresent'] = len(evs) >= 1
-        else:
-            out['spansPresent'] = False
     except Exception:
-        out['spansPresent'] = False
+        pass
+    if not out['spansPresent'] and env['services']:
+        try:
+            own = [g.get('logGroupName') for g in rt
+                   if any(str(g.get('logGroupName', '')).startswith(_RUNTIME_LOG_GROUP_PREFIX + svc + '-')
+                          for svc in env['services'])]
+            for name in own[:10]:
+                evs = logs.filter_log_events(logGroupName=name, logStreamNamePrefix='spans',
+                                             startTime=start_ms, limit=1).get('events', [])
+                if evs:
+                    out['spansPresent'] = True
+                    break
+        except Exception:
+            pass
 
     if out['transactionSearch'] != 'active':
         out['notes'].append(
@@ -497,6 +498,23 @@ def get_fleet_evaluations():
     except Exception:
         return rows
     return rows
+
+
+def get_evaluation_scopes():
+    """The per account and Region evaluation inventory written by discovery, newest data as stored.
+    [] when discovery has not run the evaluations sync yet."""
+    try:
+        items, kw = [], {'KeyConditionExpression': Key('agentId').eq('FLOWAMP_EVALS')}
+        while True:
+            page = table.query(**kw)
+            items.extend(page.get('Items', []))
+            if not page.get('LastEvaluatedKey'):
+                break
+            kw['ExclusiveStartKey'] = page['LastEvaluatedKey']
+    except Exception:  # noqa: BLE001
+        return []
+    keep = ('account', 'region', 'configs', 'batches', 'scores', 'errors', 'checkedAt')
+    return [{k: i.get(k) for k in keep} for i in items if str(i.get('sk', '')).startswith('EVALS#')]
 
 
 def get_agent_evaluations(service_name, limit=20):
@@ -651,10 +669,65 @@ def _body(event):
 
 # ── Write routes ──
 
+# The operating status engine is vendored into this bundle at synth (cdk/lib/agent-bundle.ts,
+# assembleLambdaCode). Offline tests load this file without the bundle, hence the guarded import.
+try:
+    from flowamp_status.store import recompute as _recompute
+except ImportError:  # pragma: no cover - only outside a built bundle
+    _recompute = None
+
+
+def _recompute_status(agent_id, actor):
+    """Recompute and store the agent's operating status after a write here changed an input.
+
+    Never fails the request: the human's change is already committed, and the 15-minute sweep
+    recomputes anything missed. Returns the stored fields to merge into the response, or {}.
+    """
+    if _recompute is None:
+        return {}
+    try:
+        r = _recompute(table, agent_id, actor=actor)
+    except Exception as e:  # noqa: BLE001
+        print(f'operating status recompute failed for {agent_id}: {type(e).__name__}')
+        return {}
+    if not r:
+        return {}
+    return {'operatingStatus': r['status'], 'operatingReasons': r['reasons'],
+            'operatingUncertain': r['uncertain']}
+
+
+# The AWS agent a manual registration can be linked to: an AgentCore runtime or harness, or a
+# Bedrock Agents Classic agent. Discovery adopts a manual record whose platformArn matches the
+# agent it finds (flowamp_status.adopt), so the catalog keeps one row with the human's fields.
+_PLATFORM_ARN_RE = re.compile(
+    r'^arn:aws(?:-[a-z]+)*:(?:bedrock-agentcore:[a-z0-9-]+:\d{12}:(?:runtime|harness)'
+    r'|bedrock:[a-z0-9-]+:\d{12}:agent)/[A-Za-z0-9_-]{1,100}$')
+
+
+def _check_platform_arn(arn, agent_id=''):
+    """Validate a platform ARN for a manual record. Returns (arn, error response or None)."""
+    arn = str(arn or '').strip()
+    if not arn:
+        return '', None
+    if not _PLATFORM_ARN_RE.match(arn):
+        return arn, _resp(400, {'error': 'platformArn must be an AgentCore runtime or harness ARN, '
+                                         'or a Bedrock Agents Classic agent ARN'})
+    # Already in the catalog (discovered, or another manual record): linking would make two rows
+    # claim one agent. The operator edits that row instead.
+    for i in scan_info():
+        if i.get('agentId') != agent_id and arn in (i.get('platformArn'), i.get('backingRuntimeArn'),
+                                                    i.get('runtimeId')):
+            return arn, _resp(409, {'error': 'This agent is already in the catalog', 'agentId': i['agentId']})
+    return arn, None
+
+
 def create_agent(body, actor='system'):
     name = (body.get('name') or '').strip()
     if not name:
         return _resp(400, {'error': 'name is required'})
+    platform_arn, err = _check_platform_arn(body.get('platformArn'))
+    if err:
+        return err
 
     agent_id = body.get('agentId') or _slugify(name) or str(uuid.uuid4())
     now = _now_iso()
@@ -675,6 +748,8 @@ def create_agent(body, actor='system'):
     for field in _UPDATABLE_FIELDS:
         if field in body:
             item[field] = body[field]
+    if platform_arn:
+        item['platformArn'] = platform_arn
 
     try:
         table.put_item(
@@ -688,11 +763,23 @@ def create_agent(body, actor='system'):
     write_event(agent_id, 'agent_registered',
                 {'name': name, 'platform': item['platform'], 'category': item.get('category', '')},
                 actor=actor, severity='info')
+    item.update(_recompute_status(agent_id, actor))
     return _resp(201, {k: v for k, v in item.items() if k in _AGENT_FIELDS})
 
 
 def update_agent(agent_id, body, actor='system'):
     allowed = {k: v for k, v in body.items() if k in _UPDATABLE_FIELDS}
+    if 'platformArn' in body:
+        # Only a manual record can be linked: a discovered row's ARN is discovery's to report.
+        current = table.get_item(Key={'agentId': agent_id, 'sk': 'INFO'}).get('Item')
+        if not current:
+            return _resp(404, {'error': 'Agent not found'})
+        if current.get('source') != 'manual':
+            return _resp(400, {'error': 'Only a manually registered agent can be linked to a platform ARN'})
+        arn, err = _check_platform_arn(body.get('platformArn'), agent_id)
+        if err:
+            return err
+        allowed['platformArn'] = arn
     if not allowed:
         return _resp(400, {'error': 'No updatable fields'})
 
@@ -729,7 +816,10 @@ def update_agent(agent_id, body, actor='system'):
         raise
     write_event(agent_id, 'agent_updated', {'changes': sorted(allowed.keys())},
                 actor=actor, severity='info')
-    return _resp(200, {k: v for k, v in resp['Attributes'].items() if k in _AGENT_FIELDS})
+    attrs = dict(resp['Attributes'])
+    # An owner edit can clear or raise the "No owner" reason.
+    attrs.update(_recompute_status(agent_id, actor))
+    return _resp(200, {k: v for k, v in attrs.items() if k in _AGENT_FIELDS})
 
 
 # Normalized platform-status buckets: a subset of the map in the discovery handler and the
@@ -816,7 +906,7 @@ def update_lifecycle(agent_id, body, actor='system'):
     # ── An agent cannot become active without a named owner ──
     #
     # Enforced server-side, not only in the UI: the API is directly reachable, so a rule the browser
-    # alone applies can be skipped with curl. It is also what gives the `owner-populated` compliance
+    # alone applies can be skipped with curl. It is also what gives the `flowamp-owner-assigned` compliance
     # check meaning, since discovery does not invent an owner.
     #
     # `owner` may be supplied in this same request, letting the UI prompt for one and approve in a
@@ -877,7 +967,30 @@ def update_lifecycle(agent_id, body, actor='system'):
                 {'from': current, 'to': new_state, 'reason': body.get('reason', '')},
                 actor=actor,
                 severity='warning' if new_state in ('inactive', 'rejected', 'decommissioned') else 'info')
-    return _resp(200, {k: v for k, v in resp['Attributes'].items() if k in _AGENT_FIELDS})
+    attrs = dict(resp['Attributes'])
+    # Authorization is the main input to the operating status, so this is the most common
+    # transition: approving a running agent turns Unapproved into Operating.
+    attrs.update(_recompute_status(agent_id, actor))
+    # Every approve / reject / deactivate / decommission / restore changes who the FlowAMP gate
+    # lets through, so it asks the discovery handler to re-apply the gate.
+    _request_gate_apply(f'{actor}: {current} -> {new_state} on {agent_id}')
+    return _resp(200, {k: v for k, v in attrs.items() if k in _AGENT_FIELDS})
+
+
+ENFORCEMENT_WRITE_ENABLED = os.environ.get('ENFORCEMENT_WRITE_ENABLED', 'false') == 'true'
+DISCOVERY_FN_NAME = os.environ.get('DISCOVERY_FN_NAME', '')
+
+
+def _request_gate_apply(trigger):
+    """Fire-and-forget: the decision is already committed and must not wait on a policy write
+    (which settles in tens of seconds). A failed request is logged; the 6-hourly sync re-applies."""
+    if not (ENFORCEMENT_WRITE_ENABLED and DISCOVERY_FN_NAME):
+        return
+    try:
+        boto3.client('lambda').invoke(FunctionName=DISCOVERY_FN_NAME, InvocationType='Event',
+                                      Payload=json.dumps({'enforcement_apply': True, 'trigger': trigger[:200]}).encode())
+    except Exception as e:  # noqa: BLE001
+        print(f'gate re-apply request failed: {type(e).__name__}')
 
 
 def handler(event, context):
@@ -890,14 +1003,43 @@ def handler(event, context):
 
     # ── Read routes ──
     if method == 'GET':
-        if path.endswith('/agents/{agentId}/audit'):
+        if path.endswith('/agents/{agentId}/evidence'):
             agent_id = (event.get('pathParameters') or {}).get('agentId', '')
-            return _resp(200, _project(get_agent_audits(agent_id, qs.get('limit', 10)), _AUDIT_FIELDS))
-        if path.endswith('/audits'):
-            # Fleet-wide: latest audit per agent, for the Compliance dashboard view.
-            return _resp(200, _project(get_all_latest_audits(), _AUDIT_FIELDS))
+            row = table.get_item(Key={'agentId': agent_id, 'sk': 'EVIDENCE'}).get('Item') or {}
+            return _resp(200, {'items': row.get('items') or [], 'checkedAt': row.get('checkedAt', '')})
+        if path.endswith('/enforcement'):
+            # Gateways found as enforcement points, and the last coverage pass's outcome.
+            rows = table.query(KeyConditionExpression=Key('agentId').eq('FLOWAMP_ENFORCEMENT')).get('Items', [])
+            last = table.get_item(Key={'agentId': 'FLOWAMP_PLATFORMS', 'sk': 'PLATFORM#enforcement'}).get('Item') or {}
+            return _resp(200, {
+                'gateways': [r for r in rows if str(r.get('sk', '')).startswith('GATEWAY#')],
+                'policyEngines': [r for r in rows if str(r.get('sk', '')).startswith('ENGINE#')],
+                # What the operator chose to enforce (intent only until write access exists).
+                'enforcedGateways': last.get('enforcedGateways') or [],
+                'exemptPrincipals': last.get('exemptPrincipals') or [],
+                'appliedGates': last.get('appliedGates') or {},
+                'lastAppliedAt': last.get('lastAppliedAt', ''),
+                'writeEnabled': ENFORCEMENT_WRITE_ENABLED,
+                'lastSyncAt': last.get('lastSyncAt', ''), 'lastSyncStatus': last.get('lastSyncStatus', ''),
+                'lastSyncSummary': last.get('lastSyncSummary', ''), 'lastError': last.get('lastError', ''),
+            })
         if path.endswith('/agents'):
-            return _resp(200, _project(get_agents(qs.get('platform')), _AGENT_FIELDS))
+            return _resp(200, _project(get_agents(qs.get('platform'), qs.get('operatingStatus')), _AGENT_FIELDS))
+        if path.endswith('/compliance') and qs.get('view') == 'agents':
+            # Every agent's evidence (one EVIDENCE row each), for the Compliance page's framework
+            # and agent views. A scan: the corpus is one row per agent.
+            rows = _scan_all(table, FilterExpression=Attr('sk').eq('EVIDENCE'))
+            return _resp(200, [{'agentId': r.get('agentId'), 'items': r.get('items') or [],
+                                'checkedAt': r.get('checkedAt', '')} for r in rows if r.get('agentId')])
+        if path.endswith('/compliance') and qs.get('view') == 'evidence':
+            # Account-level evidence: one row per conformance pack and per account's Security Hub
+            # AI controls, written by the discovery handler's compliance evidence pass.
+            rows = table.query(KeyConditionExpression=Key('agentId').eq('FLOWAMP_COMPLIANCE')).get('Items', [])
+            blocking = (table.get_item(Key={'agentId': 'FLOWAMP_PLATFORMS', 'sk': 'PLATFORM#compliance'})
+                        .get('Item') or {}).get('blockingControls') or []
+            return _resp(200, {'packs': [r for r in rows if str(r.get('sk', '')).startswith('PACK#')],
+                               'securityHub': [r for r in rows if str(r.get('sk', '')).startswith('SH#')],
+                               'blockingControls': blocking})
         if path.endswith('/compliance'):
             return _resp(200, _project(get_by_prefix('compliance:'), _COMPLIANCE_FIELDS))
         if path.endswith('/aops'):
@@ -925,6 +1067,9 @@ def handler(event, context):
                 'enabled': bool(readiness.get('configPresent')),
                 'readiness': readiness,
                 'fleet': _project(get_fleet_evaluations(), _EVAL_FLEET_FIELDS),
+                # Every account and Region discovery read (discovery-handler sync_evaluations):
+                # online configs, batch runs and scores, member accounts included.
+                'accounts': get_evaluation_scopes(),
             })
 
     # ── Write routes (each appends an audit EVENT# row via write_event) ──

@@ -4,12 +4,13 @@ import * as cdk from "aws-cdk-lib";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as agentcore from "aws-cdk-lib/aws-bedrockagentcore";
 import { Construct } from "constructs";
+import { enableTraceDelivery } from "./trace-delivery";
 
 /**
  * The three illustrative sample workload agents, and the code that deploys one.
  *
  * Defined here once so both consumers share a single source of truth: TeamStack (behind
- * `-c deploySampleAgents=true`) and the standalone SampleAgentsStack, which gives a FlowAMP
+ * `-c deploySampleAgents=true`) and SampleAgentsStack below (`-c samplesOnly=true`), which gives a FlowAMP
  * instance running elsewhere real cross-account agents to discover.
  *
  * They are tool-less AgentCore harnesses. Their work is prompt-shaped (summarize, classify,
@@ -191,6 +192,15 @@ export function addSampleHarness(
       resources: [`arn:aws:logs:${region}:${account}:log-group:*`],
     })
   );
+  // Unified span destination: AgentCore delivers the harness's spans into its backing runtime's
+  // own log group only if this role can put that group's resource policy. Without it the denial
+  // shows only in CloudTrail and CloudWatch Agent Observability stays empty.
+  role.addToPrincipalPolicy(
+    new iam.PolicyStatement({
+      actions: ["logs:PutResourcePolicy"],
+      resources: [`arn:aws:logs:${region}:${account}:log-group:/aws/bedrock-agentcore/runtimes/*`],
+    })
+  );
   role.addToPrincipalPolicy(
     new iam.PolicyStatement({
       actions: ["logs:CreateLogStream", "logs:PutLogEvents"],
@@ -256,5 +266,57 @@ export function addSampleHarness(
 
   // Per-agent cost-allocation tag (beats a stack-level 'platform' tag).
   cdk.Tags.of(harness).add(costTagKey, def.agentId);
+  // Tracing on its backing runtime, or the harness sends no spans and is never evaluated.
+  enableTraceDelivery(scope, def.id, harness.attrEnvironmentAgentCoreRuntimeEnvironmentAgentRuntimeArn);
   return harness.attrArn;
+}
+
+/**
+ * Deploys only the three standalone sample agents (insurance claims triage, supply-chain
+ * analyst, service request intake), with no FlowAMP platform: no DynamoDB, API Gateway,
+ * Cognito, UI, or governance agents.
+ *
+ * Use this to stand up just the sample workloads in a separate account, for example so a
+ * FlowAMP instance running elsewhere has real cross-account agents to discover. The agent
+ * definitions live in ./sample-agents, shared with TeamStack.
+ */
+export class SampleAgentsStack extends cdk.Stack {
+  constructor(scope: Construct, id: string, props?: cdk.StackProps) {
+    super(scope, id, props);
+
+    // Model the sample agents invoke. Keep this in step with team-stack.ts, since the two
+    // stacks can deploy into the same account.
+    const inferenceProfileId = "us.anthropic.claude-sonnet-5";
+    const baseModelId = "anthropic.claude-sonnet-5";
+    const inferenceProfileArn = `arn:aws:bedrock:${this.region}:${this.account}:inference-profile/${inferenceProfileId}`;
+
+    const modelInvokeStatement = new iam.PolicyStatement({
+      actions: [
+        "bedrock:InvokeModel",
+        "bedrock:InvokeModelWithResponseStream",
+        "bedrock:GetInferenceProfile",
+      ],
+      resources: [
+        inferenceProfileArn,
+        `arn:aws:bedrock:*::foundation-model/${baseModelId}`,
+        `arn:aws:bedrock:*:${this.account}:inference-profile/*`,
+      ],
+    });
+
+    const arns = SAMPLE_AGENTS.map((def) =>
+      addSampleHarness(this, def, {
+        region: this.region,
+        account: this.account,
+        inferenceProfileId,
+        modelInvokeStatement,
+        // Lets a FlowAMP running elsewhere attribute spend and key discovery on it.
+        costTagKey: "flowamp:agentId",
+      })
+    );
+
+    new cdk.CfnOutput(this, "SampleAgentHarnessArns", {
+      value: cdk.Fn.join(",", arns),
+      description: "ARNs of the 3 sample workload harnesses.",
+    });
+  }
 }

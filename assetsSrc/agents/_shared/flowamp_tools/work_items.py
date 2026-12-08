@@ -32,34 +32,7 @@ def _noop(fn_name: str, **detail) -> None:
               fn_name, json.dumps(detail, default=str))
 
 
-@tool
-def create_work_item(
-    title: str,
-    instructions: str,
-    priority: str,
-    assignee_type: str = "agent",
-    assigned_agent: str | None = None,
-    assigned_to: str | None = None,
-    assigned_group: str | None = None,
-    escalation_group: str | None = None,
-    escalation_criteria: str | None = None,
-    timeout: int = 900,
-    tags: list | None = None,
-    dependencies: list | None = None,
-    generated_by_aop_id: str | None = None,
-    review_source: str | None = None,
-    linked_compliance_sk: str | None = None,
-    linked_decision_event_id: str | None = None,
-) -> str:
-    """Create a work item. No-op in this deployment (no AOP runtime / WorkItemTable).
 
-    Returns a synthetic workItemId so callers that log or reference it keep working;
-    nothing is persisted. Use log_agent_decision to record outcomes instead.
-    """
-    work_item_id = f"WI#local-{uuid.uuid4().hex[:12]}"
-    _noop("create_work_item", title=title, priority=priority, workItemId=work_item_id)
-    return json.dumps({"workItemId": work_item_id, "status": "not-persisted",
-                       "note": "work items are not persisted in this deployment"})
 
 
 @tool
