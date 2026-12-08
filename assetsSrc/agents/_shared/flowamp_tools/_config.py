@@ -9,13 +9,9 @@ data-handler Lambda:
 
   sk = 'INFO'                         canonical entity (agent) row
   sk = 'EVENT#<ISO-ts>#<eventId>'     append-only audit event (UI Event Explorer)
-  sk = 'AUDIT#<ISO-ts>'               compliance audit report row
-  sk = 'NOTE#<ref>'                   audit note row
-  sk = 'RAI#<ISO-ts>'                 responsible-AI score row
-  sk = 'COMPLIANCE#<frameworkId>'     per-agent framework assignment
+  sk = 'EVIDENCE'                     compliance evidence (Security Hub, Config, FlowAMP checks)
   sk = 'REVIEW#<ISO-ts>'              discovery review/lifecycle marker
   sk = 'MODEL#<provider>/<name>'      inferred model registry row
-  sk = 'FRAMEWORK#<frameworkId>'      framework definition (partition 'FLOWAMP_FRAMEWORKS')
 
 Table name resolution: the AGENT_TABLE_NAME env var (injected by the CDK stack)
 always wins. There is no SSM fallback and no per-domain table name — there is
@@ -64,8 +60,4 @@ def get_agent_table():
 # The distinct table accessors all resolve to the same physical table, so every
 # accessor returns it. Keeping the distinct names lets the modules read unchanged.
 get_event_table_name = get_agent_table_name
-get_agent_compliance_table_name = get_agent_table_name
-get_compliance_framework_table_name = get_agent_table_name
 get_dynamodb_table = get_agent_table
-get_agent_compliance_table = get_agent_table
-get_compliance_framework_table = get_agent_table

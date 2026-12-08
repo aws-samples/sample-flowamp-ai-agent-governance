@@ -25,7 +25,11 @@ import json
 import os
 import boto3
 from decimal import Decimal
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+
+# The UI's origin (the CloudFront distribution), as the API's CORS preflight allows; '*' only on
+# an API-only deployment without the UI, where the preflight allows any origin too.
+CORS_ALLOW_ORIGIN = os.environ.get('CORS_ALLOW_ORIGIN', '*')
 
 ddb = boto3.resource('dynamodb')
 table = ddb.Table(os.environ['AGENT_TABLE_NAME'])
@@ -60,7 +64,7 @@ _CLEAR_NOT_SCORED = ' REMOVE raiScoreStatus, raiScoreReason'
 def get_metric(namespace, metric_name, dimensions, stat='Sum', hours=24):
     """Query CloudWatch for a metric over the last N hours."""
     try:
-        end = datetime.utcnow()
+        end = datetime.now(timezone.utc)
         start = end - timedelta(hours=hours)
         result = cw.get_metric_statistics(
             Namespace=namespace, MetricName=metric_name,
@@ -78,7 +82,7 @@ def get_metric(namespace, metric_name, dimensions, stat='Sum', hours=24):
 def count_cloudtrail_events(resource_name, hours=24):
     """Count CloudTrail events mentioning this resource in the last N hours."""
     try:
-        end = datetime.utcnow()
+        end = datetime.now(timezone.utc)
         start = end - timedelta(hours=hours)
         result = ct.lookup_events(
             LookupAttributes=[{'AttributeKey': 'ResourceName', 'AttributeValue': resource_name}],
@@ -282,7 +286,7 @@ def _mark_not_scored(agent, reason):
             ExpressionAttributeValues={
                 ':st': 'not-scored',
                 ':rsn': reason,
-                ':ts': datetime.utcnow().isoformat() + 'Z',
+                ':ts': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
             },
         )
     except Exception as e:
@@ -300,32 +304,13 @@ def compute_overall(fairness, transparency, accountability, ethics):
     return round(total)
 
 
-def get_rmf_compliance_score():
-    """
-    Pull the NIST SP 800-37 RMF compliance record and derive a modifier.
-    If the RMF framework score is low, it drags down overall RAI scores
-    because the system-level risk posture is weak.
-    Returns a multiplier between 0.90 and 1.0.
-    """
-    try:
-        item = table.get_item(Key={'agentId': 'compliance:nist-sp800-37', 'sk': 'INFO'}).get('Item')
-        if item:
-            rmf_score = float(item.get('complianceScore', 90))
-            # 100 → 1.0 multiplier, 80 → 0.95, 60 → 0.90
-            return max(0.90, min(1.0, 0.80 + (rmf_score / 500)))
-    except Exception as e:
-        print(f'RMF lookup error: {e}')
-    return 1.0
-
-
 def _scan_all(tbl, **kwargs) -> list:
     """Every item a Scan matches, across ALL pages.
 
     A Scan returns at most 1 MB per call, and AgentTable is single-table: INFO rows share it
-    with EVENT#, AUDIT#, REVIEW#, COST# and COMPLIANCE# rows, so it passes 1 MB within weeks.
+    with EVENT#, EVIDENCE, REVIEW#, COST# and COMPLIANCE# rows, so it passes 1 MB within weeks.
     A single-page Scan then silently returned a subset, so agents went missing from lists,
-    scoring and inactivation with no error anywhere. tests/test_pagination.py keeps every
-    Scan in this module routed through here.
+    scoring and inactivation with no error anywhere. Every Scan in this module goes through here.
     """
     items, start_key = [], None
     while True:
@@ -351,9 +336,6 @@ def run_scoring():
     all_items = _scan_all(table, FilterExpression=Attr('sk').eq('INFO'))
     agents = [i for i in all_items
               if not i['agentId'].startswith(('compliance:', 'aop:', 'access:'))]
-
-    # Get system-level RMF compliance modifier (SP 800-37)
-    rmf_modifier = get_rmf_compliance_score()
 
     updated = 0
     skipped = 0
@@ -395,7 +377,7 @@ def run_scoring():
                     # The platform is readable here (the score is preserved for want of signal, not
                     # of a scoreable platform), so clear any marker left by an earlier run.
                     UpdateExpression='SET raiUpdatedAt=:ts' + _CLEAR_NOT_SCORED,
-                    ExpressionAttributeValues={':ts': datetime.utcnow().isoformat() + 'Z'},
+                    ExpressionAttributeValues={':ts': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')},
                 )
             except Exception as e:
                 print(f'Timestamp update failed for {agent["agentId"]}: {e}')
@@ -407,8 +389,8 @@ def run_scoring():
         accountability = score_accountability(agent)
         ethics = score_ethics(agent)
         overall = compute_overall(fairness, transparency, accountability, ethics)
-        # Apply the RMF modifier: a weak system-level risk posture reduces the overall score.
-        overall = max(50, round(overall * rmf_modifier))
+        # Floored at 50, so a single missing signal cannot drive an agent's score to zero.
+        overall = max(50, overall)
 
         try:
             table.update_item(
@@ -419,7 +401,7 @@ def run_scoring():
                 ExpressionAttributeValues={
                     ':s': overall, ':f': fairness, ':t': transparency,
                     ':a': accountability, ':e': ethics,
-                    ':ts': datetime.utcnow().isoformat() + 'Z',
+                    ':ts': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
                 },
             )
             updated += 1
@@ -443,7 +425,7 @@ def run_scoring():
 # data-handler's contract (same Cognito-gated API).
 _CORS_HEADERS = {
     'Content-Type': 'application/json',
-    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Origin': CORS_ALLOW_ORIGIN,
     'Access-Control-Allow-Headers': 'Content-Type,Authorization',
     'Access-Control-Allow-Methods': 'POST,OPTIONS',
 }

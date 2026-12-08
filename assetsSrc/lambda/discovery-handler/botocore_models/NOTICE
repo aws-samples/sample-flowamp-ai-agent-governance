@@ -1,0 +1,17 @@
+The agent-registry-control and bedrock-agentcore-control service models in this directory are copied unmodified from botocore
+1.44.18 (https://github.com/boto/botocore), Copyright Amazon.com, Inc. or its affiliates,
+licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+
+Why it is here: the AWS Lambda python3.12 runtime in some Regions still includes botocore 1.42.x,
+which predates the AWS Agent Registry client (added in 1.43.66). 1.44.18 is used because it is the first
+model checked that reports quarantineStatus on records. The discovery Lambda sets
+AWS_DATA_PATH to this directory so the runtime's own botocore can load the model, with no SDK
+vendored into the bundle. Delete this directory and AWS_DATA_PATH once every Region's runtime
+includes botocore 1.43.66 or later.
+
+bedrock-agentcore-control is bundled for the same reason: the runtime's 1.42.x model has no
+`enforcementMode` on CreatePolicy/UpdatePolicy, which the FlowAMP gate needs to run in Log only.
+
+bedrock-agentcore (the data plane, 2024-02-28) is copied unmodified from botocore 1.44.19 under the same
+licence: the runtime's model has no ListBatchEvaluations / GetBatchEvaluation, which the evaluations
+sync uses to list batch evaluation runs (Quality page). The call failed with AttributeError before.

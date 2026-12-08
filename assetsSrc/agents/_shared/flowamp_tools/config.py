@@ -14,7 +14,6 @@ Required environment variables:
 
 Required config fields (startup raises ValueError if any are absent):
   defaultModel
-  complianceScannerModel
   discoveryEnrichmentModel
   evaluationSummaryModel
 """
@@ -24,7 +23,6 @@ import boto3
 
 _REQUIRED_FIELDS = (
     "defaultModel",
-    "complianceScannerModel",
     "discoveryEnrichmentModel",
     "evaluationSummaryModel",
 )
@@ -34,7 +32,6 @@ _config_cache: dict | None = None
 
 _LOCAL_DEFAULT_CONFIG = {
     "defaultModel": "us.anthropic.claude-sonnet-5",
-    "complianceScannerModel": "us.anthropic.claude-sonnet-5",
     # Every key names the same model. `modelInvokeStatement` in team-stack.ts grants the
     # runtimes any inference profile in this account but only one foundation-model ARN,
     # the configured base model, and invoking through a profile also authorizes against

@@ -4,7 +4,7 @@ import json
 import os
 import random
 import boto3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 ddb = boto3.resource('dynamodb')
@@ -112,7 +112,7 @@ def _finops_rows(days=7):
         base_daily = monthly_cost / 30.0
         cpi = float(item.get('costPerInvocation', Decimal('0.05')))
         for day_offset in range(days - 1, -1, -1):
-            date_str = (datetime.utcnow() - timedelta(days=day_offset)).strftime('%Y-%m-%d')
+            date_str = (datetime.now(timezone.utc) - timedelta(days=day_offset)).strftime('%Y-%m-%d')
             jitter = 1.0 + random.uniform(-FINOPS_JITTER_PCT, FINOPS_JITTER_PCT)
             d = Decimal(str(round(base_daily * jitter, 6)))
             model_inf = (d * Decimal('0.60')).quantize(Decimal('0.000001'))

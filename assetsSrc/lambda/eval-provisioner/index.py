@@ -13,8 +13,8 @@ from the UI:
     `-DEFAULT` runtime log group, then create_online_evaluation_config (idempotent: if a
     config for that agent already exists, reactivate it instead of duplicating). Returns
     a per-agent summary. Judge invocations accrue token cost, hence this is on-demand.
-  • POST /evaluations/disable — flip every FlowAMP-managed config to DISABLED (stops the
-    sampling + judge cost) without deleting it.
+  • POST /evaluations/disable — flip FlowAMP's own configs (exact names, see _disable) to
+    DISABLED (stops the sampling + judge cost) without deleting them.
 
 Config naming: `<runtimeName>Eval` (matches ^[a-zA-Z][a-zA-Z0-9_]{0,47}$). Each config
 uses session/trace/tool coverage evaluators, 100% sampling (traffic volume is low here),
@@ -24,6 +24,10 @@ import json
 import os
 
 import boto3
+
+# The UI's origin (the CloudFront distribution), as the API's CORS preflight allows; '*' only on
+# an API-only deployment without the UI, where the preflight allows any origin too.
+CORS_ALLOW_ORIGIN = os.environ.get('CORS_ALLOW_ORIGIN', '*')
 
 _region = os.environ.get("AWS_REGION", "us-east-1")
 EXECUTION_ROLE_ARN = os.environ.get("EVAL_EXECUTION_ROLE_ARN", "")
@@ -44,7 +48,7 @@ CORS_HEADERS = {
     "Content-Type": "application/json",
     "Access-Control-Allow-Headers": "Content-Type,Authorization",
     "Access-Control-Allow-Methods": "POST,OPTIONS",
-    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Origin": CORS_ALLOW_ORIGIN,
 }
 
 
@@ -112,14 +116,22 @@ def _enable():
     for service_name in SERVICE_NAMES:
         name = _config_name(service_name)
         entry = {"agent": service_name, "configName": name}
-        # Already exists → reactivate (ENABLED) rather than duplicate.
+        # Already exists → reactivate (ENABLED) rather than duplicate, and re-point it at THIS
+        # stack's execution role and the agent's current trace log group. A config outlives the
+        # stack that created it (a redeploy under another name, or a stack replaced in place), and
+        # flipping only executionStatus would leave it bound to a role that may be gone, which
+        # reports status ERROR, "Failed to assume the evaluation execution role", and runs nothing.
         if name in existing:
             cfg = existing[name]
             cfg_id = cfg.get("onlineEvaluationConfigId")
+            update = {"onlineEvaluationConfigId": cfg_id, "executionStatus": "ENABLED",
+                      "evaluationExecutionRoleArn": EXECUTION_ROLE_ARN}
+            log_group = _discover_log_group(service_name)
+            if log_group:
+                update["dataSourceConfig"] = {"cloudWatchLogs": {
+                    "logGroupNames": [log_group], "serviceNames": [service_name]}}
             try:
-                control.update_online_evaluation_config(
-                    onlineEvaluationConfigId=cfg_id, executionStatus="ENABLED"
-                )
+                control.update_online_evaluation_config(**update)
                 entry.update(status="reactivated", configId=cfg_id)
             except Exception as exc:  # noqa: BLE001
                 entry.update(status="error", error=f"reactivate failed: {exc}")
@@ -165,12 +177,23 @@ def _enable():
     return _resp(200 if ok else 207, {"action": "enable", "results": results})
 
 
+def _managed_config_names():
+    """The exact config names FlowAMP creates, one per core agent service.name."""
+    return {_config_name(s) for s in SERVICE_NAMES}
+
+
 def _disable():
-    """Flip every FlowAMP-managed config (name endswith 'Eval') to DISABLED."""
+    """Flip FlowAMP's own configs to DISABLED, and nothing else.
+
+    Matching on the exact names `_enable` creates, not on an `Eval` suffix: online-eval
+    configs are account-wide, the suffix is a natural choice for anyone's config, and the
+    role holds UpdateOnlineEvaluationConfig on `*`, so a suffix match silently switched
+    off the customer's own evaluations too."""
     control = _control()
+    managed = _managed_config_names()
     results = []
     for name, cfg in _existing_configs().items():
-        if not name.endswith("Eval"):
+        if name not in managed:
             continue
         cfg_id = cfg.get("onlineEvaluationConfigId")
         entry = {"configName": name, "configId": cfg_id}

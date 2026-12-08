@@ -11,6 +11,9 @@ behind the API and return the result. Instead it is **fire-and-forget**:
   • Invoked by API Gateway (POST /discovery/scan): it asynchronously re-invokes
     ITSELF (InvocationType='Event') and immediately returns HTTP 202. The browser
     is never held past a second or two.
+  • Invoked by the EventBridge schedule (the {"async_scan": true, "scheduled": true}
+    payload): the same long call, but only if no scan is already running, so the schedule
+    never starts a second concurrent scan on top of one an operator started.
   • Invoked asynchronously (the {"async_scan": true} payload): it performs the long
     InvokeAgentRuntime call against the scanner and lets it run to completion. The
     scanner writes discovered agents straight to the AgentTable, so the UI just
@@ -31,10 +34,14 @@ would render as the same neutral grey that means "no sync recorded".
 import json
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import boto3
 from botocore.config import Config
+
+# The UI's origin (the CloudFront distribution), as the API's CORS preflight allows; '*' only on
+# an API-only deployment without the UI, where the preflight allows any origin too.
+CORS_ALLOW_ORIGIN = os.environ.get('CORS_ALLOW_ORIGIN', '*')
 
 RUNTIME_ARN = os.environ.get("DISCOVERY_SCANNER_ARN", "")
 SELF_FUNCTION_NAME = os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "")
@@ -51,14 +58,14 @@ PLATFORM_ID = "native"
 
 CORS_HEADERS = {
     "Content-Type": "application/json",
-    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Origin": CORS_ALLOW_ORIGIN,
     "Access-Control-Allow-Headers": "Content-Type,Authorization",
     "Access-Control-Allow-Methods": "POST,OPTIONS",
 }
 
 _SCAN_PROMPT = (
     "Run a full discovery scan now: enumerate the AgentCore runtimes in this account, "
-    "classify and enrich each new one (displayName, category, riskTier, capabilities, "
+    "classify and enrich each new one (displayName, riskTier, capabilities, "
     "suggestedOwner), then commit them and report how many you discovered and committed."
 )
 
@@ -75,6 +82,39 @@ def _now() -> str:
     invocations, so a module-level timestamp would report the cold start instead of the scan.
     """
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# A scan's 'running' stamp older than this is a scan that died without reporting (the function's
+# own timeout is 600 s), so a scheduled run may start in its place.
+RUNNING_STAMP_EXPIRES = timedelta(minutes=15)
+
+
+def _claim_scheduled_run() -> bool:
+    """Stamp 'running' for a scheduled scan unless a scan is already running. Atomic, so a
+    manual scan and the schedule cannot both claim the row. Returns False when another scan
+    holds it; True otherwise, including when the row cannot be written (the scan then runs
+    unreported rather than not at all, the same trade `_stamp` makes)."""
+    if not AGENT_TABLE_NAME:
+        return True
+    expired = (datetime.now(timezone.utc) - RUNNING_STAMP_EXPIRES).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        boto3.resource("dynamodb", region_name=_region).Table(AGENT_TABLE_NAME).update_item(
+            Key={"agentId": PLATFORM_SENTINEL_PK, "sk": f"PLATFORM#{PLATFORM_ID}"},
+            UpdateExpression=("SET lastSyncAt = :t, lastSyncStatus = :running, lastError = :e, "
+                              "lastSyncSummary = :sum, platformId = :p"),
+            ConditionExpression=("attribute_not_exists(lastSyncStatus) OR lastSyncStatus <> :running "
+                                 "OR lastSyncAt < :expired"),
+            ExpressionAttributeValues={":t": _now(), ":running": "running", ":e": "", ":p": PLATFORM_ID,
+                                       ":sum": "Scheduled discovery scan started; the scanner is enumerating agents.",
+                                       ":expired": expired},
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        if type(exc).__name__ == "ConditionalCheckFailedException" or \
+                getattr(exc, "response", {}).get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        print(f"discovery-scan-invoker: could not claim the scheduled run: {type(exc).__name__}")
+        return True
 
 
 def _stamp(status: str, error: str = "", summary: str = "", only_if_running: bool = False) -> None:
@@ -166,7 +206,12 @@ def handler(event, context):
             return {"ok": False}
         # 'running' before the long call, so a scan that dies mid-flight leaves a row saying
         # a scan started and when, rather than the previous run's stale 'success'.
-        _stamp("running", summary="Discovery scan started; the scanner is enumerating agents.")
+        if event.get("scheduled"):
+            if not _claim_scheduled_run():
+                print("discovery-scan-invoker: a scan is already running; scheduled run skipped")
+                return {"ok": True, "skipped": "scan already running"}
+        else:
+            _stamp("running", summary="Discovery scan started; the scanner is enumerating agents.")
         try:
             _run_scan()
             print("discovery-scan-invoker: scan completed")

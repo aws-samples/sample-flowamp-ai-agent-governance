@@ -15,8 +15,8 @@ import * as crypto from "crypto";
  *
  * This helper produces a runtime-ready bundle by:
  *   1. copying the agent's own source (main.py, tools.py, requirements.txt),
- *   2. copying any requested shared packages (flowamp_tools,
- *      flowamp_compliance_checks) to the bundle root, and
+ *   2. copying any requested shared packages (flowamp_tools, flowamp_status) to the bundle
+ *      root, and
  *   3. vendoring the pip dependencies for the runtime's platform (linux/arm64, cp312) into
  *      the bundle via `uv pip install --target`, per the AWS direct-code-deploy Python guide:
  *      https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-get-started-code-deploy-python.html
@@ -78,6 +78,34 @@ export function assembleAgentBundle(opts: {
   }
 
   fs.writeFileSync(marker, inputHash);
+  return dest;
+}
+
+/**
+ * Stage a Lambda handler directory together with shared Python packages from `_shared`.
+ *
+ * Lambda asset directories cannot import from each other, which is why the platform status map
+ * ended up duplicated across the two discovery implementations. Logic that several handlers must
+ * apply identically (the operating status engine, `flowamp_status`) is vendored into each bundle
+ * from one source instead. The stage is rebuilt on every synth: the inputs are a few small files,
+ * and a stale copy is exactly the drift this exists to prevent. Returns the staged path for
+ * `lambda.Code.fromAsset`.
+ */
+export function assembleLambdaCode(opts: {
+  /** Absolute path to the handler's own directory (contains index.py). */
+  lambdaDir: string;
+  /** Absolute path to the `_shared` directory holding the Python packages. */
+  sharedDir: string;
+  /** Package directory names under `sharedDir` to vendor next to index.py. */
+  sharedPackages: string[];
+  /** Absolute path to the staging root (e.g. cdk.out/lambda-bundles). */
+  stagingRoot: string;
+  /** Stable name for this bundle (used as the staging subdirectory). */
+  bundleName: string;
+}): string {
+  const dest = path.join(opts.stagingRoot, opts.bundleName);
+  fs.rmSync(dest, { recursive: true, force: true });
+  copySources(opts.lambdaDir, opts.sharedDir, opts.sharedPackages, dest);
   return dest;
 }
 
